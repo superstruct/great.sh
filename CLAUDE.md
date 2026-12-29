@@ -6,7 +6,7 @@ Monorepo for great.sh: a Rust CLI (`great`) that configures AI dev environments,
 
 ## Tech stack
 
-- **CLI**: Rust 2021, clap 4 (derive), anyhow/thiserror, tokio, reqwest (rustls)
+- **CLI**: Rust 2021, clap 4 (derive), anyhow, tokio, reqwest (rustls), rmcp 3
 - **Site**: React 18 + TypeScript, Vite 7, Tailwind CSS 3, Motion
 - **Infra**: AWS CDK (S3 + CloudFront + Route53 + ACM + OIDC), GitHub Actions
 
@@ -29,13 +29,12 @@ Monorepo for great.sh: a Rust CLI (`great`) that configures AI dev environments,
 Cargo.toml                # Rust CLI package
 src/                      # Rust source
 ├── main.rs               # Entry point, CLI dispatch
-├── error.rs              # GreatError enum (thiserror)
 ├── cli/                  # Subcommand modules (init, apply, status, sync, vault, mcp, mcp_bridge, doctor, update, diff, template, loop_cmd, statusline, bootstrap, sudo, tuning, output, util)
-├── config/               # great.toml loading + schema
+├── config/               # great.toml loading, schema, atomic file writes, ${NAME} references
 ├── platform/             # OS/arch/WSL detection + PlatformCapabilities (package managers, WSL2)
-├── mcp/                  # MCP server management
-├── vault/                # Credential vault
-└── sync/                 # Cloud sync
+├── mcp/                  # .mcp.json editing, known servers, connection probe, bridge/ server
+├── vault/                # Secret providers and prompt
+└── sync/                 # Local great.toml snapshots
 tests/                    # Integration tests (assert_cmd)
 site/                     # Marketing site (React + Vite)
 ├── index.html            # Vite entry point
@@ -49,8 +48,11 @@ infra/cdk/                # AWS CDK stack
 ## Conventions
 
 ### Rust
-- Use `anyhow::Result` for application errors, `thiserror` for library error enums
+- Use `anyhow::Result` for application errors
 - No `.unwrap()` in production code — propagate errors with `?`
+- A command that could not do what was asked exits non-zero
+- Never rewrite a user's config file from a parsed model: edit it in place (`toml_edit`, `serde_json::Value`), write it with `config::file::write_atomic`, and stop if it does not parse
+- Backend CLI flags change often: check them against the installed CLI, and keep `docs/mcp-bridge.md` in step
 - Each CLI subcommand: `Args` struct (clap derive) + `pub fn run(args) -> Result<()>`
 - Nested subcommands (sync, vault, mcp, template) use inner enums
 
@@ -69,7 +71,7 @@ infra/cdk/                # AWS CDK stack
 
 ## great.sh Loop (`loop/`)
 
-The `loop/` directory contains the great.sh Loop — an evidence-gated AI agent methodology shipped as a Claude Code plugin: builder, verifier, and reviewer roles plus an optional scout, led by the user's own session. Phases end when exit criteria are met (quality gates green, no CONFIRMED blocking findings), never on fixed round caps. `great loop install` registers the `great-sh` marketplace and runs `claude plugin install great@great-sh`. These instructions are **stack-agnostic** and must work with any language/framework/toolchain.
+The `loop/` directory contains the great.sh Loop — an evidence-gated AI agent methodology shipped as a Claude Code plugin: builder, verifier, and reviewer roles plus an optional scout, led by the user's own session. The build cycle runs as a plugin workflow (`workflows/build-cycle.js`), or with ordinary subagents where workflows are unavailable; it does not use agent teams. Phases end when exit criteria are met (quality gates green, no CONFIRMED blocking findings), never on fixed round caps. `great loop install` registers the `great-sh` marketplace and runs `claude plugin install great@great-sh`. These instructions are **stack-agnostic** and must work with any language/framework/toolchain.
 
 ### Structure
 ```
@@ -79,11 +81,13 @@ loop/
 ├── skills/          # Slash-command skills (/great:loop, /great:backlog, /great:bugfix, /great:deploy, /great:discover)
 ├── hooks/           # hooks.json — statusline state-tracking hooks
 ├── scripts/         # update-state.sh hook handler
-├── teams-config.json
+├── workflows/       # build-cycle.js, the build → verify + review → fix cycle
+├── evals/           # `claude plugin eval` cases
 └── observer-template.md
 ```
 
 ### Key rules for loop files
+- **Validate every change** — `claude plugin validate --strict ./loop`; bump `plugin.json` so installs update
 - **No language-specific commands** — agents detect build system from config files
 - **No repo-specific paths** — no hardcoded paths to any project
 - **Only reference tools installed by great.sh** — `gh` CLI, standard Unix tools

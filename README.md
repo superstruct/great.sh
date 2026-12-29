@@ -16,74 +16,81 @@ claude
 ```
 
 That's it. Claude Code now has bridge tools: ask it to *"use great-bridge to
-ask gemini for a second opinion on this diff"* or *"run this refactor question
+ask codex for a second opinion on this diff"* or *"run this refactor question
 past the local ollama model"*. The bridge auto-detects whichever backend CLIs
 are installed (`gemini`, `codex`, `claude`, `grok`, `ollama`) — no Node.js, no
-extra config.
+extra config. Backends are **read-only by default**: they can read files and
+answer, but not change anything until you allow it.
 
 Drop `--scope user` to register it for the current project only.
 
 ## The MCP bridge
 
-`great mcp-bridge` is a stdio JSON-RPC 2.0 MCP server that multiplexes AI CLI
-backends behind one tool surface:
+`great mcp-bridge` is a stdio MCP server that puts several AI CLIs behind one
+tool surface:
 
 ```
                                         ┌──> gemini CLI   (GEMINI_API_KEY)
- Claude Code ──­ MCP (stdio) ──> great ──┼──> codex CLI    (OPENAI_API_KEY)
+ Claude Code ─── MCP (stdio) ──> great ──┼──> codex CLI    (login or OPENAI_API_KEY)
  (or any MCP client)          mcp-bridge├──> claude CLI   (login)
-                                        ├──> grok CLI     (XAI_API_KEY)
+                                        ├──> grok CLI     (login or XAI_API_KEY)
                                         └──> ollama       (local, no key)
 ```
 
-- **Sync and async** — `prompt` for a single round-trip; `run`/`wait`/
-  `get_result`/`kill_task` for long-running background tasks with timeouts
-  and auto-cleanup
-- **Higher-level tools** — `research` (query + file context) and
-  `analyze_code` (review / explain / optimize / security / test), plus
-  `clink` for spawning an isolated subagent with a custom system prompt
+- **Access levels** — `read-only` (default), `workspace-write` or `full`, mapped
+  to each CLI's own sandbox and permission flags. A client cannot raise it.
+- **Sync and async** — `prompt` for a single round trip; `run`/`wait`/
+  `get_result`/`kill_task` for background tasks with timeouts and cleanup
+- **Higher-level tools** — `research` (query + file context), `analyze_code`
+  (review / explain / optimize / security / test), and `clink` for a subagent
+  with its own system prompt
+- **One result shape** — answer, session ID, model, token usage, cost and errors
+  in the same structured object for every backend
+- **Session resume** — continue Claude, Codex, Gemini and Grok conversations
 - **Presets** — `minimal` (1 tool), `agent` (7, default), `research` (9),
-  `full` (10): expose only what the client needs
-- **Session resume** — continue Claude/Codex conversations across calls
-- **Guardrails** — optional `allowed-dirs` allowlist for file-reading tools,
-  per-task timeouts, opt-out of auto-approval flags
+  `full` (10). Tools outside the preset cannot be called.
+- **Current protocol** — MCP 2026-07-28, and older clients back to 2024-11-05
 
 Configure it in `great.toml` (all optional):
 
 ```toml
 [mcp-bridge]
-backends = ["gemini", "ollama"]   # default: auto-detect all installed
-default-backend = "gemini"
+backends = ["codex", "ollama"]    # default: auto-detect all installed
+default-backend = "codex"
 preset = "agent"                  # minimal | agent | research | full
+access = "read-only"              # read-only | workspace-write | full
 timeout-secs = 300
 allowed-dirs = ["~/src"]          # restrict file-reading tools
 ```
 
-Full reference — backends, config schema, adding a backend, security notes:
+Full reference — backends, access levels, config, migrating from `auto-approve`:
 [docs/mcp-bridge.md](docs/mcp-bridge.md).
 
 ## Environment provisioning
 
-The same binary takes a machine from blank to a fully configured AI dev
-environment:
+The same binary sets up an AI dev environment from a single `great.toml`:
 
-- **One command setup** — `great init` then `great apply`: tools, MCP servers,
-  agents, and secrets from a single `great.toml`
-- **MCP server management** — install, configure, and credential-inject MCP
-  servers from the registry
-- **Secret management** — `great vault` sources API keys from env, 1Password,
-  Bitwarden, or the macOS Keychain and injects them where tools expect them
+- **Declared, then confirmed** — `great init` writes the file; `great apply` shows
+  what it would install or change and asks first. It touches only what the file
+  declares. Use `--dry-run` to preview and `--yes` for unattended runs.
+- **MCP servers** — `great mcp add playwright` for well-known servers, or
+  `--command`/`--url` for any other. `great apply` writes them to `.mcp.json`
+  without touching entries it did not create, and `great mcp test` connects to
+  each server to check that it works.
+- **Secrets stay out of files** — `.mcp.json` keeps `${NAME}` references.
+  `great vault run -- claude` looks the values up in your environment, 1Password,
+  Bitwarden or the system keychain, and passes them to that command only.
 
 | Command | Description |
 |---------|-------------|
-| `great init` | Initialize a new great.sh environment |
-| `great apply` | Apply configuration to the current environment |
+| `great init` | Create a `great.toml` |
+| `great apply` | Install and configure what `great.toml` declares |
 | `great status` | Show environment status |
 | `great mcp-bridge` | Run the multi-backend MCP bridge server |
-| `great mcp` | Manage MCP servers |
-| `great vault` | Manage credentials via local secret providers |
+| `great mcp` | Add, list and test MCP servers |
+| `great vault` | Store secrets, and run commands with them |
 | `great doctor` | Diagnose environment issues |
-| `great update` | Update great.sh to the latest version |
+| `great update` | Update great.sh, verifying the download |
 | `great diff` | Show configuration diff |
 | `great template` | Manage configuration templates |
 | `great sync` | Export/import config snapshots (local storage) |
@@ -91,45 +98,51 @@ environment:
 
 ## The great.sh Loop
 
-An evidence-gated AI agent methodology shipped as a Claude Code plugin: four
-functional roles instead of a fixed pipeline, recalibrated for models that
-plan and verify their own work.
+A Claude Code plugin that takes one task from spec to commit. Nothing counts as
+done until a second agent has run it.
 
-- **builder** — implements the spec, runs quality gates, answers findings with evidence
-- **verifier** — adversarial: tries to prove the change broken or insecure (correctness, regression, security, performance)
-- **reviewer** — read-only quality review (structure, simplification, UX, output design, docs)
-- **scout** (optional) — read-only recon for large or unfamiliar change surfaces
+- **builder** — implements the spec and makes the quality gates pass
+- **verifier** — runs the change and tries to prove it broken or insecure; every
+  finding that blocks cites a reproduction
+- **reviewer** — judges structure, simplicity, UX and docs; cannot run commands or
+  edit files
+- **scout** (optional) — maps unfamiliar code before the spec is written
 
 ```
-Plan (lead) → Build & Verify (builder + verifier + reviewer) → Finish (lead)
+Spec (you) → Build → Verify + Review, in parallel → Fix → … → Commit (you)
 ```
 
-Your session is the team lead: it writes the spec, self-reviews it for gaps, spawns the team, and commits. A phase ends when its exit criteria are met — quality gates green plus no CONFIRMED blocking findings — never after a fixed number of rounds. Verifier findings must cite reproductions; the builder responds with rerun evidence, not re-argument.
-
-Roles inherit your session model by default. Pin a tier per role in `~/.claude/teams/loop/config.json` when the work demands it — e.g. Opus for security-audit-heavy verification, since Fable-class cyber safety classifiers can refuse security-probing work mid-audit.
+Your session is the lead: it writes the spec and commits. The verifier and
+reviewer start with fresh context and see the spec and the change, not the
+builder's explanation. The cycle ends when every gate passes, no confirmed
+critical or high finding is open and the reviewer approves — not after a fixed
+number of rounds. It runs as a plugin workflow, or with subagents where workflows
+are not available. No experimental settings are needed.
 
 ```sh
-great loop install            # registers the plugin with Claude Code
+great loop install            # installs or updates the plugin
 great loop install --project  # adds .tasks/ working state to the current repo
 claude                        # then: /great:backlog → /great:loop
 ```
 
 ## Templates
 
-Pre-configured environment templates from [architecton.ai](https://architecton.ai):
+Start from a template with `great init --template <name>`, or merge one into an
+existing `great.toml` with `great template apply <name>`:
 
-- **AI Full Stack (TypeScript)** — Claude Code + Codex + Gemini, Playwright MCP server, gh CLI
-- **AI Full Stack (Python)** — Python with uv, PostgreSQL MCP server, full AI agent setup
-- **AI Data Science** — CUDA, Jupyter, Gemini for data analysis, database MCP servers
-- **AI DevOps** — Terraform, AWS CLI, Docker, Kubernetes MCP servers
-- **AI Minimal** — Just Claude Code with Filesystem and Memory MCP servers
+| Template | Contents |
+|----------|----------|
+| `ai-minimal` | Claude Code, the MCP bridge and `gh` |
+| `ai-fullstack-ts` | Node 22, Deno, TypeScript and pnpm, with a filesystem MCP server |
+| `ai-fullstack-py` | Python 3.12 with uv, Node 22, with a filesystem MCP server |
+| `saas-multi-tenant` | Node, Python, Hasura and AWS CLIs, with every bridge tool |
 
 ## Development
 
 ```sh
 # CLI
 cargo build
-cargo test
+cargo test                       # needs jq and node
 cargo clippy
 
 # Marketing site
@@ -139,16 +152,14 @@ pnpm build:site
 
 ## Status and roadmap
 
-Alpha (v0.1.0). The MCP bridge, provisioning (`init`/`apply`/`doctor`), vault
-providers, and the Loop plugin work today. We welcome bug reports and feedback.
+Alpha. The MCP bridge, provisioning (`init`/`apply`/`doctor`), secret providers
+and the Loop plugin work today; see the [changelog](CHANGELOG.md) for what changed.
 
-Being candid about scope: `great sync` currently exports/imports configuration
-snapshots to local storage. A hosted cloud-sync service is **not planned** —
-use the local secret providers (env, 1Password, Bitwarden, Keychain) to share
-credentials across machines.
+`great sync` saves snapshots of `great.toml` on this machine. A hosted cloud-sync
+service is **not planned** — commit `great.toml`, and use a shared secret provider
+for credentials.
 
-- [GitHub Issues](https://github.com/superstruct/great.sh/issues)
-- [Discussions](https://github.com/superstruct/great.sh/discussions)
+Questions, bugs and ideas: [Discussions](https://github.com/superstruct/great.sh/discussions)
 
 ## License
 
