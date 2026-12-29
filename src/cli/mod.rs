@@ -77,7 +77,7 @@ pub enum Command {
     /// Render a statusline for Claude Code
     Statusline(statusline::Args),
 
-    /// Run the MCP bridge to other AI CLIs (stdio)
+    /// Run the MCP bridge server, which lets AI clients call other AI CLIs
     #[command(name = "mcp-bridge")]
     McpBridge(mcp_bridge::Args),
 }

@@ -10,7 +10,7 @@ use crate::mcp::bridge::paths::Allowlist;
 use crate::mcp::bridge::server::{start_bridge, BridgeOptions};
 use crate::mcp::bridge::tools::Preset;
 
-/// Start an inbuilt MCP bridge server (stdio JSON-RPC 2.0) — no Node.js required.
+/// Run the MCP bridge server, which lets AI clients call other AI CLIs
 #[derive(ClapArgs)]
 #[command(next_help_heading = "Bridge Options")]
 pub struct Args {
