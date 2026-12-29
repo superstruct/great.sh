@@ -126,21 +126,23 @@ fn is_shipped_statusline(value: &Value) -> bool {
         || *value == serde_json::json!({"command": STATUSLINE_COMMAND})
 }
 
-/// Check if a hook matcher array entry is a great-loop hook (legacy format).
-/// Identifies by checking if any hook command contains "great-loop/update-state.sh".
-fn is_great_loop_hook(entry: &serde_json::Value) -> bool {
-    entry
-        .get("hooks")
-        .and_then(|h| h.as_array())
-        .map(|hooks| {
-            hooks.iter().any(|hook| {
-                hook.get("command")
-                    .and_then(|c| c.as_str())
-                    .map(|c| c.contains("great-loop/update-state.sh"))
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false)
+/// Whether a hook handler is one that a pre-plugin installer added.
+fn is_great_loop_handler(handler: &Value) -> bool {
+    handler
+        .get("command")
+        .and_then(|command| command.as_str())
+        .is_some_and(|command| command.contains("great-loop/update-state.sh"))
+}
+
+/// Remove great-loop handlers from a matcher group, keeping any others in it.
+/// Returns whether the group still has a purpose.
+fn strip_great_loop_handlers(group: &mut Value) -> bool {
+    let Some(handlers) = group.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
+        return true;
+    };
+    let before = handlers.len();
+    handlers.retain(|handler| !is_great_loop_handler(handler));
+    !handlers.is_empty() || before == 0
 }
 
 /// Names of the 4 current role agent files shipped in the plugin.
@@ -263,7 +265,7 @@ fn remove_hooks_from_value(obj: &mut serde_json::Map<String, serde_json::Value>)
 
         for (_event, matchers) in hooks.iter_mut() {
             if let Some(arr) = matchers.as_array_mut() {
-                arr.retain(|entry| !is_great_loop_hook(entry));
+                arr.retain_mut(strip_great_loop_handlers);
             }
         }
 
@@ -335,6 +337,37 @@ fn note_agent_teams_env(settings: &Value) {
         output::info(&format!(
             "Note: the loop no longer needs {} (set in ~/.claude/settings.json).",
             AGENT_TEAMS_ENV
+        ));
+    }
+}
+
+/// Permissions that installers before 0.6.0 put into a new settings.json.
+const FORMERLY_ADDED_PERMISSIONS: [&str; 7] = [
+    "Bash(cargo *)",
+    "Bash(pnpm *)",
+    "Read",
+    "Write",
+    "Edit",
+    "Glob",
+    "Grep",
+];
+
+/// Point out permissions an older installer granted without asking. They are
+/// not removed: the user may have come to rely on them.
+fn note_old_permissions(settings: &Value) {
+    let allowed = settings
+        .pointer("/permissions/allow")
+        .and_then(|allow| allow.as_array());
+    let all_present = allowed.is_some_and(|allowed| {
+        FORMERLY_ADDED_PERMISSIONS
+            .iter()
+            .all(|rule| allowed.iter().any(|entry| entry == rule))
+    });
+    if all_present {
+        output::warning(&format!(
+            "~/.claude/settings.json allows {} without asking. An earlier great.sh installer \
+             added these. Remove any you do not want from permissions.allow.",
+            FORMERLY_ADDED_PERMISSIONS.join(", ")
         ));
     }
 }
@@ -848,6 +881,7 @@ fn configure_settings(settings_path: &Path) -> Result<()> {
         return Ok(());
     };
     note_agent_teams_env(&settings);
+    note_old_permissions(&settings);
 
     if !merge_loop_settings(&mut settings) {
         output::success("Nothing to change in ~/.claude/settings.json");
@@ -1314,21 +1348,30 @@ mod tests {
     }
 
     #[test]
-    fn test_is_great_loop_hook_positive() {
-        let entry = serde_json::json!({
-            "matcher": "",
-            "hooks": [{"type": "command", "command": "~/.claude/hooks/great-loop/update-state.sh"}]
-        });
-        assert!(super::is_great_loop_hook(&entry));
-    }
-
-    #[test]
-    fn test_is_great_loop_hook_negative() {
-        let entry = serde_json::json!({
-            "matcher": "",
-            "hooks": [{"type": "command", "command": "/usr/local/bin/my-hook.sh"}]
-        });
-        assert!(!super::is_great_loop_hook(&entry));
+    fn test_hook_removal_keeps_the_users_own_handlers() {
+        let ours = serde_json::json!(
+            {"type": "command", "command": "~/.claude/hooks/great-loop/update-state.sh"}
+        );
+        let theirs = serde_json::json!({"type": "command", "command": "notify-me.sh"});
+        let mut settings = serde_json::json!({"hooks": {
+            "Stop": [{"matcher": "", "hooks": [ours, theirs]}],
+            "SessionEnd": [{"hooks": [ours]}],
+            "PreToolUse": [{"matcher": "Bash", "hooks": [theirs]}, {"matcher": "x", "hooks": []}]
+        }});
+        let object = settings.as_object_mut().unwrap();
+        assert!(super::remove_hooks_from_value(object));
+        assert_eq!(
+            settings,
+            serde_json::json!({"hooks": {
+                "Stop": [{"matcher": "", "hooks": [theirs]}],
+                "PreToolUse": [
+                    {"matcher": "Bash", "hooks": [theirs]},
+                    {"matcher": "x", "hooks": []}
+                ]
+            }})
+        );
+        let object = settings.as_object_mut().unwrap();
+        assert!(!super::remove_hooks_from_value(object));
     }
 
     #[test]
