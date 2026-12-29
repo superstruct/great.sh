@@ -66,8 +66,8 @@ jobs:
       - name: Generate checksums
         working-directory: release
         run: |
-          sha256sum great-linux-x86_64 great-linux-aarch64 great-macos-x86_64 great-macos-aarch64 \
-            | tee SHA256SUMS
+          sha256sum great-linux-x86_64 great-linux-aarch64 great-macos-x86_64 great-macos-aarch64 >SHA256SUMS
+          cat SHA256SUMS
 
       # SHA256SUMS sits next to the binaries, so it only detects corruption. The
       # attestation ties each binary to this workflow and commit.
