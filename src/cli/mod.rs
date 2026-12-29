@@ -53,7 +53,7 @@ pub enum Command {
     /// Save and restore great.toml snapshots on this machine
     Sync(sync::Args),
 
-    /// Manage encrypted credentials
+    /// Store secrets, and run commands with them
     Vault(vault::Args),
 
     /// Manage MCP servers
@@ -71,13 +71,13 @@ pub enum Command {
     /// Manage configuration templates
     Template(template::Args),
 
-    /// Install and manage the great.sh Loop agent team
+    /// Install and manage the great.sh Loop plugin for Claude Code
     Loop(loop_cmd::Args),
 
-    /// Render a single statusline for Claude Code (called every 300ms)
+    /// Render a statusline for Claude Code
     Statusline(statusline::Args),
 
-    /// Start an inbuilt MCP bridge server (stdio JSON-RPC 2.0) — no Node.js required
+    /// Run the MCP bridge to other AI CLIs (stdio)
     #[command(name = "mcp-bridge")]
     McpBridge(mcp_bridge::Args),
 }
