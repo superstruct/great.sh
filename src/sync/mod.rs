@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
+use crate::config::file::write_atomic;
+
 /// Get the local sync directory (~/.local/share/great/sync/).
 pub fn sync_dir() -> Result<PathBuf> {
     let data_dir = dirs::data_local_dir()
@@ -33,7 +35,7 @@ pub fn save_local(data: &[u8]) -> Result<PathBuf> {
 
     // Also update the "latest" symlink/copy
     let latest = dir.join("latest.bin");
-    std::fs::write(&latest, data).context("failed to write latest sync blob")?;
+    write_atomic(&latest, data)?;
 
     Ok(path)
 }

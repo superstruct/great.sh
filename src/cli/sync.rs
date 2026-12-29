@@ -3,6 +3,7 @@ use clap::{Args as ClapArgs, Subcommand};
 
 use crate::cli::output;
 use crate::config;
+use crate::config::file::{backup, write_atomic};
 use crate::sync;
 
 #[derive(ClapArgs)]
@@ -13,11 +14,11 @@ pub struct Args {
 
 #[derive(Subcommand)]
 pub enum SyncCommand {
-    /// Push local configuration to sync storage
+    /// Save a snapshot of great.toml on this machine
     Push,
-    /// Pull configuration from sync storage
+    /// Show or restore the latest snapshot
     Pull {
-        /// Apply the pulled config to great.toml (backs up existing)
+        /// Restore the snapshot to great.toml (backs up existing)
         #[arg(long)]
         apply: bool,
     },
@@ -49,22 +50,15 @@ fn run_push() -> Result<()> {
     let data = sync::export_config(&config_path)?;
     output::info(&format!("Config size: {} bytes", data.len()));
 
-    // Save locally (cloud sync is a future feature)
-    output::warning("Cloud sync is not yet available. Saving locally.");
-
     let save_path = sync::save_local(&data)?;
     output::success(&format!("Saved to {}", save_path.display()));
-
-    output::info("When cloud sync is available, this will upload encrypted config to great.sh.");
+    output::info("Snapshots stay on this machine; nothing is uploaded.");
     Ok(())
 }
 
 fn run_pull(apply: bool) -> Result<()> {
     output::header("great sync pull");
     println!();
-
-    // Load from local storage (cloud sync is a future feature)
-    output::warning("Cloud sync is not yet available. Loading from local storage.");
 
     match sync::load_local()? {
         Some(data) => {
@@ -89,17 +83,12 @@ fn run_pull(apply: bool) -> Result<()> {
 
                 // Backup existing config if it exists
                 if config_path.exists() {
-                    let backup = config_path.with_extension("toml.bak");
-                    std::fs::copy(&config_path, &backup)
-                        .context("failed to backup existing great.toml")?;
-                    output::info(&format!(
-                        "Backed up existing config to {}",
-                        backup.display()
-                    ));
+                    let saved = backup(&config_path)?;
+                    output::info(&format!("Backed up existing config to {}", saved.display()));
                 }
 
                 // Write the pulled data
-                std::fs::write(&config_path, &content).context("failed to write great.toml")?;
+                write_atomic(&config_path, content.as_bytes())?;
 
                 output::success(&format!("Applied sync data to {}", config_path.display()));
                 output::info("Run `great apply` to provision the restored environment.");

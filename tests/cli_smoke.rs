@@ -644,13 +644,12 @@ fn sync_pull_no_data() {
     let dir = TempDir::new().unwrap();
     great()
         .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env_remove("XDG_DATA_HOME")
         .args(["sync", "pull"])
         .assert()
         .success()
-        .stderr(
-            predicate::str::contains("No sync data found")
-                .or(predicate::str::contains("Cloud sync")),
-        );
+        .stderr(predicate::str::contains("No sync data found"));
 }
 
 // -----------------------------------------------------------------------

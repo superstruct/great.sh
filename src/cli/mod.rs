@@ -50,7 +50,7 @@ pub enum Command {
     /// Show environment status
     Status(status::Args),
 
-    /// Sync configuration with the cloud
+    /// Save and restore great.toml snapshots on this machine
     Sync(sync::Args),
 
     /// Manage encrypted credentials

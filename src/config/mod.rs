@@ -1,3 +1,4 @@
+pub mod file;
 pub mod schema;
 
 use std::path::PathBuf;
