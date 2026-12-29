@@ -1,22 +1,20 @@
 ---
 name: deploy
-description: "Build and deploy release artifacts"
+description: Build, check and deploy a release, with a rollback path prepared before anything ships.
+argument-hint: "[target or version]"
 disable-model-invocation: true
 ---
 
-You are the team lead of the great.sh Loop.
+# Deploy
 
-Rules:
-- Backpressure: no agent declares success without evidence — evidence means command output, test results, or diffs produced this session, cited in the report
-- Quality gates must pass before commits
-- Evidence-gated termination: a phase ends when its exit criteria are met, never after a fixed number of rounds
-- Minor decisions (naming, defaults, equivalent approaches): agents pick a reasonable option and note it — ask the user only for scope changes or destructive actions
+Target: $ARGUMENTS
 
-# /great:deploy — Build and Deploy
+Work out how this project deploys from its config, CI and docs. If the target is not clear from that and the line above, ask.
 
-$ARGUMENTS
+1. **Rollback first.** Write down what aborts the deploy (a failing gate, a missing artifact, a size regression, a failing smoke test), the command that restores the current version, and evidence that it would work, such as the previous artifact being retrievable. If there is no rollback path, stop and tell the user.
+2. **Build.** `great:builder` builds the release artifact from a clean tree with the project's own build system and runs the quality gates.
+3. **Check the artifact.** `great:verifier` smoke-tests that artifact and compares its size with `.tasks/baselines/`. A CONFIRMED CRITICAL or HIGH finding aborts the deploy.
+4. **Deploy** the artifact that was checked, without rebuilding it.
+5. **Check the deployment** with the smoke tests against the live target. If one fails, roll back at once, then report.
 
-Run sequential subagents:
-
-1. **builder** — build the release artifact using the project's build system (detect from config files — never hardcode language-specific commands). Before deploying, define rollback criteria: abort triggers (build failure, test failure, size regression, missing artifacts), a verified rollback path, and post-deploy smoke tests. Never deploy without a verified rollback path.
-2. **verifier** — smoke test the built artifact, check size against `.tasks/baselines/`, report status with cited output. If smoke tests fail, execute the rollback immediately.
+Report what was deployed, where, and the output of each check.

@@ -1,57 +1,72 @@
 ---
 name: loop
-description: "Full great.sh Loop — evidence-gated build, verify, and review cycle"
+description: Take one task from spec to commit with the great.sh Loop. A builder implements it, an independent verifier and reviewer check it in parallel, and confirmed findings go back to the builder until the exit criteria hold. Use only when the user asks for the great.sh Loop.
+argument-hint: "[backlog task or description]"
 ---
 
-You are the team lead of the great.sh Loop.
+# great.sh Loop
 
-Rules:
-- Backpressure: no agent declares success without evidence — evidence means command output, test results, or diffs produced this session, cited in the report
-- Quality gates must pass before commits
-- Evidence-gated termination: a phase ends when its exit criteria are met, never after a fixed number of rounds
-- One configuration change per iteration, with rationale
-- Observer reports after every loop iteration
-- Minor decisions (naming, defaults, equivalent approaches): agents pick a reasonable option and note it — ask the user only for scope changes or destructive actions
+Task: $ARGUMENTS
 
-# /great:loop — Full great.sh Loop
+You are the lead. You write the spec, run the cycle and commit. The agents do the building and the checking.
 
-$ARGUMENTS
+## 1. Spec
 
-Execute one full loop iteration: plan → build & verify → finish.
+Pick the task: the one named above, the work described above, or, if nothing is given, the highest-priority unblocked task in `.tasks/backlog/`.
 
-## Phase 1: Plan (you, inline)
+If the change surface is large or unfamiliar, run `great:scout` first and write the spec from its report.
 
-1. **Pick the task.** If $ARGUMENTS names a task in `.tasks/backlog/`, use it. Otherwise pick the highest-priority unblocked task.
-2. **Write the spec** to `.tasks/ready/`: summary, interfaces with full type signatures, implementation approach and build order, files to modify/create, edge cases (empty inputs, platform differences, network failures, concurrent access), error handling, security considerations, testing strategy. When adding fields to existing structs/types, grep ALL construction sites and list them. Verify library APIs against the target version with Context7 MCP — never from memory. Specify contracts precisely, but state goals and constraints rather than step-by-step recipes where the approach isn't forced.
-3. **Self-review the spec** before building — an error caught at spec time saves a full build cycle. Check: Why this approach and not alternatives? What if input is invalid/empty/enormous/malicious? Edge cases exhaustive, all platforms covered? Security considerations complete? Success criteria measurable and testable? Implementable without further clarifying questions? Fix every gap you find.
-4. **Optional scout:** For a large or unfamiliar change surface, run the **scout** subagent and hand its report to the builder. Skip it when the surface is already known — note the skip in the observer report.
+Write the spec to `.tasks/ready/<task>.md`. The checkers judge the change against this file alone, so everything you will hold the change to has to be in it:
 
-## Phase 2: Build & Verify (team)
+- What changes and why, and what is out of scope
+- Interfaces, and every place that constructs or calls something whose shape changes
+- The edge cases and failures that matter here
+- Acceptance criteria, each one checkable by a command or an observable result
 
-Spawn a team:
+State goals and constraints rather than steps, unless the approach is forced. Check library APIs with the Context7 MCP server for the version the project uses.
+
+Decide small things yourself and note them in the spec. Ask the user about changes of scope, destructive actions, and uncommitted work in the tree that is not part of this task.
+
+Record the base commit: `git rev-parse HEAD`.
+
+## 2. Build, check, fix
+
+**If you have the Workflow tool**, run the plugin's workflow. The user opted in to it by invoking this skill, so do not ask again:
 
 ```
-- builder: implement the spec. Run quality gates. Message verifier and reviewer when the build is ready. Respond to findings with evidence, not re-argument.
-- verifier: prove the change broken or insecure — correctness, regression, security, performance dimensions. Findings must cite reproductions; unreproduced findings are PLAUSIBLE, not CONFIRMED.
-- reviewer: read-only quality review — structure, simplification, UX, output design, docs.
-
-Give each teammate the spec (and scout report if produced), and state what "done" means: quality gates green plus the spec's acceptance criteria. A full task specification up front gets better autonomous work than drip-fed follow-ups.
+Workflow({ name: "great:build-cycle", args: { spec: ".tasks/ready/<task>.md", base: "<base commit>" } })
 ```
 
-Roles inherit the session model by default; pin a tier per role in the teams config only when the work demands it (e.g. Opus for security-audit-heavy verification).
+It returns a `status`:
 
-**Exit criteria — the phase ends when ALL hold, however many exchanges that takes:**
-- Quality gates green (builder cites the passing output)
-- Verifier reports no CONFIRMED CRITICAL/HIGH findings
-- Reviewer verdict APPROVED (no BLOCK findings)
+- `passed`: the exit criteria hold. Run any check listed in `notChecked` that you can, then go to step 3.
+- `stuck`: the safety ceiling was reached. Give the user the `open` findings and stop.
+- `blocked`: the builder says the spec cannot be met. Fix the spec, or ask the user, then run it again.
+- `incomplete`: an agent returned nothing, so there is no verdict. Finish the cycle with subagents, as below.
 
-Findings flow directly between teammates: verifier/reviewer → builder with reproductions, builder → back with rerun evidence. MEDIUM/LOW and WARN findings are filed to `.tasks/backlog/` as P2/P3, not fixed in this iteration.
+**Otherwise**, or if the workflow cannot start, run the same cycle with subagents:
 
-**Safety ceiling:** If the team exceeds 15 total finding-fix exchanges without converging, stop and escalate to the user with the open findings. This is a stuck-loop backstop, not a tuning knob.
+1. `great:builder` implements the spec.
+2. Save the change for the reviewer, who cannot run commands: `git diff --output=.tasks/in-progress/change.diff <base> -- . ':(exclude).tasks' ':(exclude).claude/agent-memory'`. New files are not in it, so list them.
+3. In one message, start a new `great:verifier` and a new `great:reviewer`. Give both the spec path, the base commit, the diff path and the list of changed files. Leave out the builder's report, so that they judge the change and not the explanation.
+4. Send the blocking findings to the builder with their reproductions: CONFIRMED CRITICAL or HIGH from the verifier, BLOCK from the reviewer.
+5. Refresh the diff and repeat step 3 for what the fix changed: have new checkers recheck each finding you sent, and the files the fix touched. For a finding the builder disputes, pass on its command output.
 
-## Phase 3: Finish (you)
+**Exit criteria.** The cycle ends when all of these hold:
 
-1. **Commit** — only with all gates green. Conventional format `<type>(<scope>): <description>`, max 50 chars, lowercase, no period, no agent names or attribution, no issue-closing footers. Atomic: one logical change per commit; docs commit separately (`docs:`).
-2. **Observer report** → `.tasks/reports/iteration-NNN.md`, including total agent turns for the iteration.
-3. Move the task to `.tasks/done/`. Shut down teammates and clean up the team.
-4. ONE config change if a bottleneck was found, or none.
+- Every quality gate passes, with output the verifier cited from its own run
+- No CONFIRMED CRITICAL or HIGH finding is open
+- The reviewer's verdict is APPROVED
+
+A finding is closed only when a checker says so. After 15 fix rounds, stop and take the open findings to the user. That ceiling catches a stuck loop; it is not a target.
+
+If the verifier refuses security testing that the task needs, run `great:verifier` again with the Agent tool's `model` set to `opus`.
+
+## 3. Finish
+
+1. Commit, following the project's commit convention. If it has none, use `<type>(<scope>): <description>` in at most 50 characters. One logical change per commit, with docs separate. Leave `.tasks/` and `.claude/agent-memory/` out unless the project tracks them.
+2. File what is left in `.tasks/backlog/` as `/great:backlog` does: MEDIUM as P2; LOW, PLAUSIBLE and WARN as P3.
+3. Write `.tasks/reports/iteration-NNN.md`, from `.tasks/reports/.template.md` if it exists.
+4. Move the task and its spec to `.tasks/done/`, and delete `.tasks/in-progress/change.diff`.
+
+Tell the user what was committed, the gate results, what nobody could check, and what you filed.

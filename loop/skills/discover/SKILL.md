@@ -1,18 +1,18 @@
 ---
 name: discover
-description: "UX discovery sweep"
+description: Explore a product's user experience and turn the problems found into backlog tasks, without changing code. Use only when the user asks for a great.sh discovery sweep.
+argument-hint: "[area to explore]"
 ---
 
-You are the team lead of the great.sh Loop.
+# UX discovery sweep
 
-Rules:
-- Backpressure: no agent declares success without evidence — evidence means command output, test results, or diffs produced this session, cited in the report
-- Quality gates must pass before commits
-- Evidence-gated termination: a phase ends when its exit criteria are met, never after a fixed number of rounds
-- Minor decisions (naming, defaults, equivalent approaches): agents pick a reasonable option and note it — ask the user only for scope changes or destructive actions
+Scope: $ARGUMENTS
 
-# /great:discover — UX Discovery Sweep
+`great:reviewer` explores, but it cannot run commands. Prepare what it needs first:
 
-$ARGUMENTS
+- **Web**: start the app and pass on the URL and any test credentials.
+- **Command line or API**: run the main journeys, including the failing ones, save the commands and their output to `.tasks/in-progress/`, and pass on the path.
 
-Run the **reviewer** subagent for a full exploratory sweep of the user experience (Playwright MCP for web) — no fixes, no code changes. Then triage its findings yourself into `.tasks/backlog/` task files with testable acceptance criteria, deduplicated against the existing backlog.
+Have it walk the journeys in scope as a new user would and report every problem, with where it happens and what the user is left unable to do. It is reviewing a product rather than a change, so there is no verdict to give.
+
+Then file the findings as `/great:backlog` does, one task per underlying problem, and give the user the list in priority order.

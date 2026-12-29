@@ -1,40 +1,27 @@
-# Iteration NNN — Observer Report
+# Iteration NNN: Observer Report
 
 | Field | Value |
 |---|---|
 | Date | YYYY-MM-DD |
-| Task | NNNN — [title] |
-| Commit | `[hash]` |
-| Binary delta | [size change] |
+| Task | NNNN: [title] |
+| Commits | `[hash]` |
+| Fix rounds | [count] |
 
-## Task Completed
+## Outcome
 
-[1-2 sentence summary of what was delivered]
+[What was delivered, in one or two sentences]
 
-## Agent Performance
+## Evidence
 
-List only agents that participated in this iteration.
-
-| Agent | Role | Turns | Notes |
-|---|---|---|---|
-| [Name] | [Role] | 1 | [Key observation or "Clean"] |
+- Gates: [command: result, one per line]
+- Findings: [count by status and severity, and how each blocking one was closed]
+- Artifact size: [change against baseline, or "not applicable"]
+- Filed for later: [task numbers, or "none"]
 
 ## Bottleneck
 
-[Agent + reason, or "None — zero-rework iteration"]
+[What cost the most rework and why, or "none"]
 
-## Metrics
+## Next change
 
-- Total agent turns: [count of subagent runs + teammate finding-fix exchanges]
-- Tests: [count]
-- Lint/fmt: [status]
-- CONFIRMED findings: [count by severity]
-- Review blockers: [count]
-
-## Hypothesis
-
-[What would improve the next iteration — one specific, testable change]
-
-## Config Change
-
-[One change + rationale, or "None"]
+[One specific change to the spec, the prompts or the process that would have prevented it, or "none"]
