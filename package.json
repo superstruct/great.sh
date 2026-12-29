@@ -1,7 +1,7 @@
 {
   "name": "great-sh-workspace",
   "private": true,
-  "packageManager": "pnpm@10.22.0",
+  "packageManager": "pnpm@10.34.10",
   "scripts": {
     "dev": "pnpm --filter great-sh dev",
     "build:site": "pnpm --filter great-sh build"

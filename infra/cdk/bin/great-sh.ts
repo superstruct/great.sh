@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import * as cdk from 'aws-cdk-lib';
-import { GreatShStack } from '../lib/great-sh-stack';
+import { GreatShStack } from '../lib/great-sh-stack.ts';
 
 const app = new cdk.App();
 

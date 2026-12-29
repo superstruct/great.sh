@@ -167,7 +167,7 @@ export class GreatShStack extends cdk.Stack {
       maxSessionDuration: cdk.Duration.hours(2),
     });
 
-    cdkDeployRole.addToPolicy(new iam.PolicyStatement({
+    cdkDeployRole.addToPrincipalPolicy(new iam.PolicyStatement({
       sid: 'CdkBootstrapRoleAssumption',
       effect: iam.Effect.ALLOW,
       actions: ['sts:AssumeRole'],
@@ -179,7 +179,7 @@ export class GreatShStack extends cdk.Stack {
       ],
     }));
 
-    cdkDeployRole.addToPolicy(new iam.PolicyStatement({
+    cdkDeployRole.addToPrincipalPolicy(new iam.PolicyStatement({
       sid: 'CloudFormationReadAccess',
       effect: iam.Effect.ALLOW,
       actions: ['cloudformation:DescribeStacks'],
@@ -209,7 +209,7 @@ export class GreatShStack extends cdk.Stack {
       maxSessionDuration: cdk.Duration.hours(1),
     });
 
-    deployRole.addToPolicy(new iam.PolicyStatement({
+    deployRole.addToPrincipalPolicy(new iam.PolicyStatement({
       sid: 'S3ContentDeployment',
       effect: iam.Effect.ALLOW,
       actions: [
@@ -224,7 +224,7 @@ export class GreatShStack extends cdk.Stack {
       ],
     }));
 
-    deployRole.addToPolicy(new iam.PolicyStatement({
+    deployRole.addToPrincipalPolicy(new iam.PolicyStatement({
       sid: 'CloudFrontInvalidation',
       effect: iam.Effect.ALLOW,
       actions: ['cloudfront:CreateInvalidation'],

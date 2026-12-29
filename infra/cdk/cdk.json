@@ -1,5 +1,5 @@
 {
-  "app": "node --max-old-space-size=4096 -r ts-node/register/transpile-only bin/great-sh.ts",
+  "app": "node --max-old-space-size=4096 bin/great-sh.ts",
   "watch": {
     "include": [
       "**"
