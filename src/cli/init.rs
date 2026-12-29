@@ -1,11 +1,12 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
 
-use crate::cli::output;
+use crate::cli::{output, template};
+use crate::config::file::write_atomic;
 use crate::config::schema::*;
 use crate::platform;
 
@@ -67,8 +68,9 @@ pub fn run(args: Args) -> Result<()> {
     output::header("Tools");
     eprintln!();
 
-    let mut runtimes = HashMap::new();
-    let mut cli_tools = HashMap::new();
+    let mut runtimes = BTreeMap::new();
+    let mut cli_tools = BTreeMap::new();
+    let latest = || CliTool::Version("latest".to_string());
 
     if prompt_yes_no("Install Node.js?", true)? {
         let version = prompt("Node.js version", "22")?;
@@ -90,31 +92,31 @@ pub fn run(args: Args) -> Result<()> {
 
     // Common CLI tools
     if prompt_yes_no("Install common CLI tools (ripgrep, fd, bat, jq)?", true)? {
-        cli_tools.insert("rg".to_string(), "latest".to_string());
-        cli_tools.insert("fd".to_string(), "latest".to_string());
-        cli_tools.insert("bat".to_string(), "latest".to_string());
-        cli_tools.insert("jq".to_string(), "latest".to_string());
+        cli_tools.insert("rg".to_string(), latest());
+        cli_tools.insert("fd".to_string(), latest());
+        cli_tools.insert("bat".to_string(), latest());
+        cli_tools.insert("jq".to_string(), latest());
     }
 
     if prompt_yes_no("Install GitHub CLI (gh)?", true)? {
-        cli_tools.insert("gh".to_string(), "latest".to_string());
+        cli_tools.insert("gh".to_string(), latest());
     }
 
     // Package managers
     if runtimes.contains_key("node")
         && prompt_yes_no("Install pnpm (fast Node.js package manager)?", true)?
     {
-        cli_tools.insert("pnpm".to_string(), "latest".to_string());
+        cli_tools.insert("pnpm".to_string(), latest());
     }
     if runtimes.contains_key("python")
         && prompt_yes_no("Install uv (fast Python package manager)?", true)?
     {
-        cli_tools.insert("uv".to_string(), "latest".to_string());
+        cli_tools.insert("uv".to_string(), latest());
     }
 
     // Shell prompt
     if prompt_yes_no("Install Starship prompt?", false)? {
-        cli_tools.insert("starship".to_string(), "latest".to_string());
+        cli_tools.insert("starship".to_string(), latest());
         // Starship shell config is handled by `great apply` after install
         output::info("  Nerd Font will also be installed (required for Starship glyphs)");
     }
@@ -125,15 +127,14 @@ pub fn run(args: Args) -> Result<()> {
     eprintln!();
 
     if prompt_yes_no("Install AWS CLI + CDK?", false)? {
-        cli_tools.insert("aws".to_string(), "latest".to_string());
-        // CDK install is handled via tool_install_spec in apply (npm install -g aws-cdk)
-        cli_tools.insert("cdk".to_string(), "latest".to_string());
+        cli_tools.insert("aws".to_string(), latest());
+        cli_tools.insert("cdk".to_string(), latest());
     }
     if prompt_yes_no("Install Azure CLI?", false)? {
-        cli_tools.insert("az".to_string(), "latest".to_string());
+        cli_tools.insert("az".to_string(), latest());
     }
     if prompt_yes_no("Install Google Cloud CLI?", false)? {
-        cli_tools.insert("gcloud".to_string(), "latest".to_string());
+        cli_tools.insert("gcloud".to_string(), latest());
     }
 
     if !runtimes.is_empty() || !cli_tools.is_empty() {
@@ -152,14 +153,15 @@ pub fn run(args: Args) -> Result<()> {
     output::header("AI Agents");
     eprintln!();
 
-    let mut agents = HashMap::new();
+    let mut agents = BTreeMap::new();
 
     // Claude is the primary agent
     agents.insert(
         "claude".to_string(),
         AgentConfig {
             provider: Some("anthropic".to_string()),
-            model: Some("claude-sonnet-5".to_string()),
+            // An alias, so the file does not go stale with each release
+            model: Some("sonnet".to_string()),
             ..Default::default()
         },
     );
@@ -170,7 +172,6 @@ pub fn run(args: Args) -> Result<()> {
             "codex".to_string(),
             AgentConfig {
                 provider: Some("openai".to_string()),
-                model: Some("codex-mini".to_string()),
                 ..Default::default()
             },
         );
@@ -181,7 +182,6 @@ pub fn run(args: Args) -> Result<()> {
             "gemini".to_string(),
             AgentConfig {
                 provider: Some("google".to_string()),
-                model: Some("gemini-2.5-pro".to_string()),
                 ..Default::default()
             },
         );
@@ -194,22 +194,19 @@ pub fn run(args: Args) -> Result<()> {
     output::header("MCP Servers");
     eprintln!();
 
-    let mut mcps = HashMap::new();
+    let mut mcps = BTreeMap::new();
 
     if prompt_yes_no("Add filesystem MCP server?", true)? {
         mcps.insert(
             "filesystem".to_string(),
             McpConfig {
-                command: "npx".to_string(),
+                command: Some("npx".to_string()),
                 args: Some(vec![
                     "-y".to_string(),
                     "@modelcontextprotocol/server-filesystem".to_string(),
                     ".".to_string(),
                 ]),
-                env: None,
-                transport: None,
-                url: None,
-                enabled: None,
+                ..Default::default()
             },
         );
     }
@@ -280,13 +277,17 @@ pub fn run(args: Args) -> Result<()> {
     let platform_cfg = match &info.platform {
         platform::Platform::MacOS { .. } => Some(PlatformConfig {
             macos: Some(PlatformOverride {
-                extra_tools: Some(vec!["coreutils".to_string()]),
+                extra_tools: Some(vec![ExtraTool::Name("coreutils".to_string())]),
             }),
             ..Default::default()
         }),
-        platform::Platform::Wsl { .. } => Some(PlatformConfig {
+        // wslu is packaged by Ubuntu, but not by Debian
+        platform::Platform::Wsl {
+            distro: platform::LinuxDistro::Ubuntu,
+            ..
+        } => Some(PlatformConfig {
             wsl2: Some(PlatformOverride {
-                extra_tools: Some(vec!["wslu".to_string()]),
+                extra_tools: Some(vec![ExtraTool::Name("wslu".to_string())]),
             }),
             ..Default::default()
         }),
@@ -298,7 +299,7 @@ pub fn run(args: Args) -> Result<()> {
     let toml_string =
         toml::to_string_pretty(&config).context("failed to serialize configuration")?;
 
-    std::fs::write(config_path, &toml_string).context("failed to write great.toml")?;
+    write_atomic(config_path, toml_string.as_bytes())?;
 
     eprintln!();
     output::success(&format!("Created {}", config_path.display()));
@@ -310,28 +311,23 @@ pub fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
-/// Initialize from a named built-in template, writing it directly to `config_path`.
-fn init_from_template(template: &str, config_path: &Path) -> Result<()> {
-    let toml_content = match template {
-        "ai-fullstack-ts" => include_str!("../../templates/ai-fullstack-ts.toml"),
-        "ai-fullstack-py" => include_str!("../../templates/ai-fullstack-py.toml"),
-        "ai-minimal" => include_str!("../../templates/ai-minimal.toml"),
-        "saas-multi-tenant" => include_str!("../../templates/saas-multi-tenant.toml"),
-        _ => {
-            output::error(&format!(
-                "Unknown template: {}. Available: ai-fullstack-ts, ai-fullstack-py, ai-minimal, saas-multi-tenant",
-                template
-            ));
-            return Ok(());
-        }
+/// Initialize from a named template, writing it directly to `config_path`.
+fn init_from_template(name: &str, config_path: &Path) -> Result<()> {
+    let Some(content) = template::content(name) else {
+        output::error(&format!(
+            "Unknown template: {}. Available: {}",
+            name,
+            template::names().join(", ")
+        ));
+        return Ok(());
     };
 
-    std::fs::write(config_path, toml_content).context("failed to write great.toml")?;
+    write_atomic(config_path, content.as_bytes())?;
 
     output::success(&format!(
         "Created {} from template '{}'",
         config_path.display(),
-        template
+        name
     ));
     output::info("Run `great apply` to provision your environment.");
     Ok(())

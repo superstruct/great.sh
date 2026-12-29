@@ -1,214 +1,479 @@
 pub mod bridge;
+pub mod known;
+pub mod probe;
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Map, Value};
 
-use crate::config::schema::McpConfig;
+use crate::config::file::write_atomic;
+use crate::config::refs;
+use crate::config::schema::{McpConfig, McpEndpoint};
+use crate::config::GreatConfig;
 
-/// The `.mcp.json` format used by Claude Code and other AI tools.
+/// Name under which the built-in bridge is registered.
+pub const BRIDGE_SERVER: &str = "great-bridge";
+
+/// Top-level `.mcp.json` key recording the servers `great` wrote.
 ///
-/// Structure: `{"mcpServers": {"name": {"command": "...", "args": [...], "env": {...}}}}`
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
-pub struct McpJsonConfig {
-    /// Map of server name to server entry, serialized as `"mcpServers"`.
-    #[serde(rename = "mcpServers", default)]
-    pub mcp_servers: HashMap<String, McpServerEntry>,
+/// It maps a server's name to a fingerprint of the entry as written. A server
+/// belongs to `great` only while its entry still matches: one the user added,
+/// or edited since, is never changed or removed. The record lives in the file
+/// itself so that it travels with the repository; Claude Code ignores unknown
+/// top-level keys and keeps them when it edits the file.
+const MANAGED_KEY: &str = "x-great-managed";
+const SERVERS_KEY: &str = "mcpServers";
+
+/// The project's `.mcp.json`, edited in place.
+///
+/// The file is shared with other tools and people, so it is handled as plain
+/// JSON: everything `great` does not change keeps its value and position.
+pub struct McpJson {
+    path: PathBuf,
+    root: Map<String, Value>,
+    indent: String,
+    trailing_newline: bool,
 }
 
-/// A single MCP server entry within `.mcp.json`.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct McpServerEntry {
-    /// The command to run the MCP server process.
-    pub command: String,
-    /// Arguments to pass to the command.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub args: Option<Vec<String>>,
-    /// Environment variables for the server process.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub env: Option<HashMap<String, String>>,
+/// What has to happen to one server's entry.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Change {
+    /// Not in the file yet.
+    Add(Value),
+    /// Written by `great` earlier; the declaration has changed since.
+    Update(Value),
+    /// Written by `great` earlier; now disabled.
+    Remove,
+    /// Nothing to do.
+    None,
+    /// Differs from the declaration, but was not written by `great`.
+    Foreign,
 }
 
-impl McpJsonConfig {
-    /// Load `.mcp.json` from a path, or return an empty config if the file does not exist.
+impl McpJson {
+    /// Load the file, or start an empty one if it does not exist.
+    ///
+    /// A file that cannot be understood is an error: continuing would replace
+    /// whatever it contains.
     pub fn load(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e).with_context(|| format!("failed to read {}", path.display())),
+        };
+
+        let root = if text.trim().is_empty() {
+            Map::new()
+        } else {
+            let value: Value = serde_json::from_str(&text).with_context(|| {
+                format!(
+                    "{} is not valid JSON and was left unchanged -- fix it and try again",
+                    path.display()
+                )
+            })?;
+            match value {
+                Value::Object(map) => map,
+                _ => bail!(
+                    "{} does not contain a JSON object and was left unchanged",
+                    path.display()
+                ),
+            }
+        };
+        for key in [SERVERS_KEY, MANAGED_KEY] {
+            if root.get(key).is_some_and(|v| !v.is_object()) {
+                bail!(
+                    "'{key}' in {} is not a JSON object; the file was left unchanged",
+                    path.display()
+                );
+            }
         }
-        let content =
-            std::fs::read_to_string(path).context(format!("failed to read {}", path.display()))?;
-        let config: Self = serde_json::from_str(&content)
-            .context(format!("failed to parse {}", path.display()))?;
-        Ok(config)
+
+        let indent = text
+            .lines()
+            .find_map(|l| {
+                let width = l.len() - l.trim_start().len();
+                (width > 0 && width < l.len()).then(|| l[..width].to_string())
+            })
+            .unwrap_or_else(|| "  ".to_string());
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            root,
+            indent,
+            trailing_newline: text.is_empty() || text.ends_with('\n'),
+        })
     }
 
-    /// Save this config as pretty-printed JSON to the given path.
-    pub fn save(&self, path: &Path) -> Result<()> {
-        let json = serde_json::to_string_pretty(self).context("failed to serialize MCP config")?;
-        std::fs::write(path, json).context(format!("failed to write {}", path.display()))?;
-        Ok(())
+    /// Names of all servers in the file.
+    pub fn server_names(&self) -> impl Iterator<Item = &str> {
+        self.servers()
+            .into_iter()
+            .flat_map(|s| s.keys())
+            .map(String::as_str)
     }
 
-    /// Check if a server with the given name is already configured.
-    pub fn has_server(&self, name: &str) -> bool {
-        self.mcp_servers.contains_key(name)
+    /// A server's entry.
+    pub fn server(&self, name: &str) -> Option<&Value> {
+        self.servers()?.get(name)
+    }
+
+    fn servers(&self) -> Option<&Map<String, Value>> {
+        self.root.get(SERVERS_KEY)?.as_object()
+    }
+
+    /// Whether `great` wrote this entry and nobody has changed it since.
+    pub fn is_managed(&self, name: &str) -> bool {
+        let recorded = self
+            .root
+            .get(MANAGED_KEY)
+            .and_then(|m| m.get(name))
+            .and_then(Value::as_str);
+        match (recorded, self.server(name)) {
+            (Some(recorded), Some(entry)) => recorded == fingerprint(entry),
+            _ => false,
+        }
+    }
+
+    /// Compare a server with what it should be; `None` means disabled.
+    pub fn compare(&self, name: &str, desired: Option<Value>) -> Change {
+        match (self.server(name), desired) {
+            (None, None) => Change::None,
+            (None, Some(entry)) => Change::Add(entry),
+            (Some(current), Some(entry)) if *current == entry => Change::None,
+            (Some(_), Some(entry)) if self.is_managed(name) => Change::Update(entry),
+            (Some(_), None) if self.is_managed(name) => Change::Remove,
+            (Some(_), _) => Change::Foreign,
+        }
+    }
+
+    /// Carry out a change found by [`Self::compare`].
+    pub fn apply(&mut self, name: &str, change: Change) {
+        match change {
+            Change::Add(entry) | Change::Update(entry) => {
+                let mark = Value::String(fingerprint(&entry));
+                self.object(SERVERS_KEY).insert(name.to_string(), entry);
+                self.object(MANAGED_KEY).insert(name.to_string(), mark);
+            }
+            Change::Remove => {
+                // `shift_remove` keeps the order of the remaining entries.
+                self.object(SERVERS_KEY).shift_remove(name);
+                self.object(MANAGED_KEY).shift_remove(name);
+                if self.object(MANAGED_KEY).is_empty() {
+                    self.root.shift_remove(MANAGED_KEY);
+                }
+            }
+            Change::None | Change::Foreign => {}
+        }
+    }
+
+    /// The object under a top-level key, created if missing.
+    fn object(&mut self, key: &str) -> &mut Map<String, Value> {
+        let value = self
+            .root
+            .entry(key)
+            .or_insert_with(|| Value::Object(Map::new()));
+        match value {
+            Value::Object(map) => map,
+            _ => unreachable!("load() rejects a non-object '{key}'"),
+        }
+    }
+
+    /// Write the file, keeping its indentation and mode.
+    pub fn save(&self) -> Result<()> {
+        use serde::Serialize;
+        let mut out = Vec::new();
+        let formatter = serde_json::ser::PrettyFormatter::with_indent(self.indent.as_bytes());
+        let mut serializer = serde_json::Serializer::with_formatter(&mut out, formatter);
+        self.root
+            .serialize(&mut serializer)
+            .context("failed to serialize .mcp.json")?;
+        if self.trailing_newline {
+            out.push(b'\n');
+        }
+        write_atomic(&self.path, &out)
     }
 }
 
-/// Resolve `${SECRET_NAME}` references in env values against the process environment.
+/// Fingerprint of an entry, independent of the order of its keys.
 ///
-/// Any reference whose variable is not set is left as-is so the user can see what
-/// is missing.
-pub fn resolve_env(env: &HashMap<String, String>) -> HashMap<String, String> {
-    let re = regex::Regex::new(r"\$\{([A-Z_][A-Z0-9_]*)\}").expect("valid regex");
-    env.iter()
-        .map(|(k, v)| {
-            let resolved = re.replace_all(v, |caps: &regex::Captures| {
-                let var_name = &caps[1];
-                std::env::var(var_name).unwrap_or_else(|_| caps[0].to_string())
-            });
-            (k.clone(), resolved.to_string())
+/// This detects edits, not tampering, so a short non-cryptographic hash
+/// (64-bit FNV-1a) of the canonical JSON is enough.
+fn fingerprint(entry: &Value) -> String {
+    fn canonical(value: &Value, out: &mut String) {
+        match value {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                out.push('{');
+                for key in keys {
+                    out.push_str(&Value::String(key.clone()).to_string());
+                    out.push(':');
+                    canonical(&map[key], out);
+                    out.push(',');
+                }
+                out.push('}');
+            }
+            Value::Array(items) => {
+                out.push('[');
+                for item in items {
+                    canonical(item, out);
+                    out.push(',');
+                }
+                out.push(']');
+            }
+            other => out.push_str(&other.to_string()),
+        }
+    }
+    let mut text = String::new();
+    canonical(entry, &mut text);
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{hash:016x}")
+}
+
+/// The `.mcp.json` entry for a server declared in `great.toml`.
+///
+/// `${NAME}` references are copied as they are. Claude Code expands them from
+/// its environment, so secrets stay out of this commonly committed file.
+pub fn entry_for(config: &McpConfig) -> Result<Value, String> {
+    let mut entry = Map::new();
+    match config.endpoint()? {
+        McpEndpoint::Stdio { command } => {
+            entry.insert("command".into(), json!(command));
+            if let Some(args) = &config.args {
+                entry.insert("args".into(), json!(args));
+            }
+            if let Some(env) = &config.env {
+                entry.insert("env".into(), json!(env));
+            }
+        }
+        endpoint @ (McpEndpoint::Http { url } | McpEndpoint::Sse { url }) => {
+            entry.insert("type".into(), json!(endpoint.transport()));
+            entry.insert("url".into(), json!(url));
+            if let Some(headers) = &config.headers {
+                entry.insert("headers".into(), json!(headers));
+            }
+        }
+    }
+    Ok(Value::Object(entry))
+}
+
+/// The servers `.mcp.json` should contain; `None` for disabled ones.
+fn desired_servers(cfg: &GreatConfig) -> Result<BTreeMap<String, Option<Value>>> {
+    let mut desired = BTreeMap::new();
+    for (name, server) in cfg.mcp.iter().flatten() {
+        let entry = if server.is_enabled() {
+            let entry = entry_for(server).map_err(|e| anyhow::anyhow!("mcp '{name}': {e}"))?;
+            Some(entry)
+        } else {
+            None
+        };
+        desired.insert(name.clone(), entry);
+    }
+    if let Some(bridge) = &cfg.mcp_bridge {
+        let mut args = vec!["mcp-bridge".to_string()];
+        if let Some(preset) = &bridge.preset {
+            args.extend(["--preset".to_string(), preset.clone()]);
+        }
+        if let Some(backends) = &bridge.backends {
+            args.extend(["--backends".to_string(), backends.join(",")]);
+        }
+        desired
+            .entry(BRIDGE_SERVER.to_string())
+            .or_insert_with(|| Some(json!({"command": "great", "args": args})));
+    }
+    Ok(desired)
+}
+
+/// What it takes to bring `.mcp.json` in line with `great.toml`, for every
+/// declared server.
+pub fn changes(cfg: &GreatConfig, json: &McpJson) -> Result<Vec<(String, Change)>> {
+    Ok(desired_servers(cfg)?
+        .into_iter()
+        .map(|(name, desired)| {
+            let change = json.compare(&name, desired);
+            (name, change)
+        })
+        .collect())
+}
+
+/// Names of `env` variables and headers that hold a literal value in
+/// `.mcp.json` although `great.toml` declares them as a `${NAME}` reference.
+/// Earlier versions of `great` wrote resolved secrets there.
+pub fn literal_secrets(entry: &Value, config: &McpConfig) -> Vec<String> {
+    [("env", &config.env), ("headers", &config.headers)]
+        .into_iter()
+        .filter_map(|(section, declared)| Some((section, declared.as_ref()?)))
+        .flat_map(|(section, declared)| {
+            declared
+                .iter()
+                .filter(|(_, value)| !refs::find(value).is_empty())
+                .filter(move |(key, _)| {
+                    entry[section][key.as_str()]
+                        .as_str()
+                        .is_some_and(|v| !v.is_empty() && refs::find(v).is_empty())
+                })
+                .map(|(key, _)| key.clone())
         })
         .collect()
 }
 
-/// Return the project-level `.mcp.json` path (in the current directory).
-pub fn project_mcp_path() -> PathBuf {
-    PathBuf::from(".mcp.json")
-}
-
-/// Test if an MCP server can start by spawning it and checking for a running process.
-///
-/// Returns `Ok(true)` if the process starts successfully, `Ok(false)` if the
-/// command cannot be spawned (e.g., binary not found).
-pub fn test_server(config: &McpConfig) -> Result<bool> {
-    let mut cmd = std::process::Command::new(&config.command);
-    if let Some(args) = &config.args {
-        cmd.args(args);
-    }
-    if let Some(env) = &config.env {
-        let resolved = resolve_env(env);
-        for (k, v) in &resolved {
-            cmd.env(k, v);
-        }
-    }
-
-    // Try to start the process, give it a moment, then check if it's running
-    cmd.stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-
-    match cmd.spawn() {
-        Ok(mut child) => {
-            // Wait briefly then kill — we just want to know if it starts
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            let _ = child.kill();
-            let _ = child.wait();
-            Ok(true)
-        }
-        Err(_) => Ok(false),
-    }
+/// The `.mcp.json` that belongs to a `great.toml`: the one beside it.
+pub fn mcp_json_path(config_path: &Path) -> PathBuf {
+    config_path.with_file_name(".mcp.json")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn server(toml: &str) -> McpConfig {
+        toml::from_str(toml).unwrap()
+    }
+
+    fn load(text: &str) -> (tempfile::TempDir, McpJson) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".mcp.json");
+        std::fs::write(&path, text).unwrap();
+        let json = McpJson::load(&path).unwrap();
+        (dir, json)
+    }
+
     #[test]
-    fn test_mcp_json_roundtrip() {
-        let mut config = McpJsonConfig::default();
-        let mcp = McpServerEntry {
-            command: "npx".to_string(),
-            args: Some(vec!["-y".to_string(), "server-fs".to_string()]),
-            env: None,
-        };
-        config.mcp_servers.insert("filesystem".to_string(), mcp);
+    fn missing_file_is_empty_and_saves_as_mcp_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".mcp.json");
+        let mut json = McpJson::load(&path).unwrap();
+        assert_eq!(json.server_names().count(), 0);
 
-        let json = serde_json::to_string_pretty(&config).unwrap();
-        let parsed: McpJsonConfig = serde_json::from_str(&json).unwrap();
+        let entry = entry_for(&server("command = \"npx\"\nargs = [\"-y\", \"fs\"]")).unwrap();
+        let change = json.compare("fs", Some(entry));
+        assert!(matches!(change, Change::Add(_)));
+        json.apply("fs", change);
+        json.save().unwrap();
 
-        assert!(parsed.has_server("filesystem"));
-        assert!(!parsed.has_server("nonexistent"));
-
-        let entry = &parsed.mcp_servers["filesystem"];
-        assert_eq!(entry.command, "npx");
+        let reloaded = McpJson::load(&path).unwrap();
         assert_eq!(
-            entry.args.as_ref().unwrap(),
-            &vec!["-y".to_string(), "server-fs".to_string()]
+            reloaded.server("fs").unwrap(),
+            &json!({"command": "npx", "args": ["-y", "fs"]})
+        );
+        assert!(reloaded.is_managed("fs"));
+    }
+
+    #[test]
+    fn unknown_content_order_and_indentation_survive() {
+        let text = "{\n    \"zeta\": 1,\n    \"mcpServers\": {\n        \"web\": {\n            \"type\": \"http\",\n            \"url\": \"https://x\",\n            \"oauth\": {}\n        },\n        \"alpha\": {\n            \"command\": \"a\"\n        }\n    },\n    \"beta\": [\n        true\n    ]\n}";
+        let (dir, mut json) = load(text);
+        let change = json.compare("new", Some(json!({"command": "n"})));
+        json.apply("new", change);
+        let change = json.compare("new", None);
+        assert_eq!(change, Change::Remove);
+        json.apply("new", change);
+        json.save().unwrap();
+        // Adding and removing a server is a perfect round trip.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".mcp.json")).unwrap(),
+            text
         );
     }
 
     #[test]
-    fn test_mcp_json_format() {
-        let mut config = McpJsonConfig::default();
-        let mcp = McpServerEntry {
-            command: "node".to_string(),
-            args: Some(vec!["server.js".to_string()]),
-            env: Some(HashMap::from([("PORT".to_string(), "3000".to_string())])),
-        };
-        config.mcp_servers.insert("test-server".to_string(), mcp);
-
-        let json = serde_json::to_string(&config).unwrap();
-        // Verify top-level key is "mcpServers"
-        assert!(json.contains("\"mcpServers\""));
-        assert!(json.contains("\"test-server\""));
-    }
-
-    #[test]
-    fn test_resolve_env_with_vars() {
-        std::env::set_var("GREAT_MCP_TEST_VAR", "resolved_value");
-        let env = HashMap::from([("KEY".to_string(), "${GREAT_MCP_TEST_VAR}".to_string())]);
-        let resolved = resolve_env(&env);
-        assert_eq!(resolved["KEY"], "resolved_value");
-        std::env::remove_var("GREAT_MCP_TEST_VAR");
-    }
-
-    #[test]
-    fn test_resolve_env_missing_var() {
-        let env = HashMap::from([(
-            "KEY".to_string(),
-            "${DEFINITELY_MISSING_VAR_XYZ}".to_string(),
-        )]);
-        let resolved = resolve_env(&env);
-        assert_eq!(resolved["KEY"], "${DEFINITELY_MISSING_VAR_XYZ}");
-    }
-
-    #[test]
-    fn test_resolve_env_no_refs() {
-        let env = HashMap::from([("KEY".to_string(), "plain_value".to_string())]);
-        let resolved = resolve_env(&env);
-        assert_eq!(resolved["KEY"], "plain_value");
-    }
-
-    #[test]
-    fn test_load_nonexistent_returns_empty() {
-        let path = Path::new("/tmp/great_test_nonexistent_mcp.json");
-        let config = McpJsonConfig::load(path).unwrap();
-        assert!(config.mcp_servers.is_empty());
-    }
-
-    #[test]
-    fn test_save_and_load_roundtrip() {
+    fn invalid_files_are_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".mcp.json");
-
-        let mut config = McpJsonConfig::default();
-        let mcp = McpServerEntry {
-            command: "echo".to_string(),
-            args: Some(vec!["hello".to_string()]),
-            env: None,
-        };
-        config.mcp_servers.insert("echo-server".to_string(), mcp);
-        config.save(&path).unwrap();
-
-        let loaded = McpJsonConfig::load(&path).unwrap();
-        assert!(loaded.has_server("echo-server"));
-        assert_eq!(loaded.mcp_servers["echo-server"].command, "echo");
+        for text in [
+            "{\"mcpServers\": {\"a\": {},}}",
+            "[]",
+            "{\"mcpServers\": []}",
+            "{\"x-great-managed\": 3}",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let err = McpJson::load(&path).err().expect(text);
+            assert!(err.to_string().contains("left unchanged"), "{err}");
+        }
     }
 
     #[test]
-    fn test_project_mcp_path() {
-        let path = project_mcp_path();
-        assert_eq!(path, PathBuf::from(".mcp.json"));
+    fn only_unmodified_great_entries_are_managed() {
+        let (_dir, mut json) = load(r#"{"mcpServers": {"mine": {"command": "x"}}}"#);
+        assert_eq!(json.compare("mine", None), Change::Foreign);
+        assert_eq!(
+            json.compare("mine", Some(json!({"command": "y"}))),
+            Change::Foreign
+        );
+        // An identical entry needs no change, and is not adopted either.
+        assert_eq!(
+            json.compare("mine", Some(json!({"command": "x"}))),
+            Change::None
+        );
+        assert!(!json.is_managed("mine"));
+
+        let change = json.compare("ours", Some(json!({"command": "x"})));
+        json.apply("ours", change);
+        assert!(matches!(
+            json.compare("ours", Some(json!({"command": "y"}))),
+            Change::Update(_)
+        ));
+
+        json.object(SERVERS_KEY)
+            .insert("ours".into(), json!({"command": "x", "timeout": 5}));
+        assert_eq!(json.compare("ours", None), Change::Foreign);
+    }
+
+    #[test]
+    fn fingerprint_ignores_key_order_only() {
+        let a: Value = serde_json::from_str(r#"{"a": 1, "b": {"c": 2, "d": 3}}"#).unwrap();
+        let b: Value = serde_json::from_str(r#"{"b": {"d": 3, "c": 2}, "a": 1}"#).unwrap();
+        assert_eq!(fingerprint(&a), fingerprint(&b));
+        assert_ne!(fingerprint(&json!([1, 2])), fingerprint(&json!([2, 1])));
+        // The value is stored in users' files, so it must never change.
+        assert_eq!(fingerprint(&json!({"command": "x"})), "dd8036f132d87ab8");
+    }
+
+    #[test]
+    fn entries_follow_the_transport_and_keep_references() {
+        let http = server(
+            "transport = \"http\"\nurl = \"https://x/mcp\"\nheaders = { Authorization = \"Bearer ${TOKEN}\" }",
+        );
+        assert_eq!(
+            entry_for(&http).unwrap(),
+            json!({"type": "http", "url": "https://x/mcp",
+                   "headers": {"Authorization": "Bearer ${TOKEN}"}})
+        );
+        let url_only = server("url = \"https://x/mcp\"");
+        assert_eq!(
+            entry_for(&url_only).unwrap(),
+            json!({"type": "http", "url": "https://x/mcp"})
+        );
+        let stdio = server("command = \"srv\"\nenv = { KEY = \"${TOKEN}\" }");
+        assert_eq!(
+            entry_for(&stdio).unwrap(),
+            json!({"command": "srv", "env": {"KEY": "${TOKEN}"}})
+        );
+        assert!(entry_for(&server("enabled = true")).is_err());
+    }
+
+    #[test]
+    fn literal_secrets_are_noticed() {
+        let config = server("command = \"srv\"\nenv = { KEY = \"${TOKEN}\", MODE = \"fast\" }");
+        let written_by_old_version = json!({"command": "srv", "env": {"KEY": "abc", "MODE": "x"}});
+        assert_eq!(literal_secrets(&written_by_old_version, &config), ["KEY"]);
+        let good = json!({"command": "srv", "env": {"KEY": "${OTHER}"}});
+        assert!(literal_secrets(&good, &config).is_empty());
+    }
+
+    #[test]
+    fn file_belongs_beside_the_config() {
+        assert_eq!(
+            mcp_json_path(Path::new("/p/great.toml")),
+            Path::new("/p/.mcp.json")
+        );
+        assert_eq!(
+            mcp_json_path(Path::new("great.toml")),
+            Path::new(".mcp.json")
+        );
     }
 }

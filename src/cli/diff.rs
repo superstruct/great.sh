@@ -4,10 +4,13 @@ use anyhow::Result;
 use clap::Args as ClapArgs;
 use colored::Colorize;
 
+use crate::cli::mcp::{command_available, project_dir};
 use crate::cli::output;
 use crate::cli::util;
-use crate::config;
-use crate::platform::command_exists;
+use crate::config::{self, schema::McpEndpoint};
+use crate::mcp::{self, mcp_json_path, Change, McpJson};
+use crate::platform::{command_exists, tools};
+use crate::vault::Resolver;
 
 /// Arguments for the `great diff` subcommand.
 ///
@@ -92,8 +95,10 @@ pub fn run(args: Args) -> Result<()> {
 
         // CLI tools
         if let Some(cli_tools) = &tools.cli {
-            for (name, declared_version) in cli_tools {
-                let installed = command_exists(name);
+            for (name, tool) in cli_tools {
+                let binary = tools::binary_name(name, tool);
+                let declared_version = tool.version();
+                let installed = command_exists(binary);
                 if !installed {
                     install_count += 1;
                     tool_diffs.push(format!(
@@ -103,8 +108,8 @@ pub fn run(args: Args) -> Result<()> {
                         format!("(need {})", declared_version).dimmed()
                     ));
                 } else if declared_version != "latest" && declared_version != "stable" {
-                    if let Some(actual) = util::get_command_version(name) {
-                        if !actual.contains(declared_version.as_str()) {
+                    if let Some(actual) = util::get_command_version(binary) {
+                        if !actual.contains(declared_version) {
                             configure_count += 1;
                             tool_diffs.push(format!(
                                 "  {} {} {}",
@@ -129,86 +134,82 @@ pub fn run(args: Args) -> Result<()> {
     }
 
     // MCP Servers diff
-    if let Some(mcps) = &cfg.mcp {
-        let mut mcp_diffs = Vec::new();
-
-        for (name, mcp) in mcps {
-            // Skip disabled servers
-            if mcp.enabled == Some(false) {
-                continue;
-            }
-
-            // Check if the command for this MCP server exists
-            let cmd_available = command_exists(&mcp.command);
-            if !cmd_available {
-                install_count += 1;
-                mcp_diffs.push(format!(
-                    "  {} {} {}",
-                    "+".green(),
-                    name.bold(),
-                    format!("({} — not found)", mcp.command).dimmed()
-                ));
-            }
-
-            // Check if MCP config exists in project .mcp.json
-            let mcp_json_path = std::path::Path::new(".mcp.json");
-            if !mcp_json_path.exists() {
-                // .mcp.json doesn't exist at all — all declared servers need configuring
-                if cmd_available {
-                    configure_count += 1;
-                    mcp_diffs.push(format!(
-                        "  {} {} {}",
-                        "~".yellow(),
-                        name.bold(),
-                        "(command available, needs .mcp.json config)".dimmed()
-                    ));
+    let mcp_json = McpJson::load(&mcp_json_path(&config_path))?;
+    let mut mcp_diffs = Vec::new();
+    for (name, change) in mcp::changes(&cfg, &mcp_json)? {
+        // A missing command has to be installed before anything else matters
+        let missing_command = cfg
+            .mcp
+            .as_ref()
+            .and_then(|servers| servers.get(&name))
+            .filter(|server| server.is_enabled())
+            .and_then(|server| match server.endpoint() {
+                Ok(McpEndpoint::Stdio { command })
+                    if !command_available(command, &project_dir(&config_path)) =>
+                {
+                    Some(command)
                 }
+                _ => None,
+            });
+        let (marker, note) = match (missing_command, change) {
+            (Some(command), _) => {
+                install_count += 1;
+                ("+".green(), format!("({command} — not found)"))
             }
-        }
-
-        if !mcp_diffs.is_empty() {
-            has_diff = true;
-            output::header_stdout("MCP Servers");
-            for diff in &mcp_diffs {
-                println!("{}", diff);
+            (None, Change::None) => continue,
+            (None, Change::Foreign) => (
+                "~".yellow(),
+                "(differs in .mcp.json, not managed by great)".to_string(),
+            ),
+            (None, change) => {
+                configure_count += 1;
+                let note = match change {
+                    Change::Remove => "(disabled, still in .mcp.json)",
+                    Change::Update(_) => "(changed, needs updating in .mcp.json)",
+                    _ => "(needs .mcp.json config)",
+                };
+                ("~".yellow(), note.to_string())
             }
-            println!();
+        };
+        mcp_diffs.push(format!("  {} {} {}", marker, name.bold(), note.dimmed()));
+    }
+    if !mcp_diffs.is_empty() {
+        has_diff = true;
+        output::header_stdout("MCP Servers");
+        for diff in &mcp_diffs {
+            println!("{}", diff);
         }
+        println!();
     }
 
-    // Secrets diff (unified with deduplication)
+    // Secrets diff: required ones and those referenced in the config
     let mut all_missing_secrets: BTreeSet<String> = BTreeSet::new();
     let mut secret_diffs: Vec<String> = Vec::new();
-
-    // Phase 1: secrets.required
-    if let Some(secrets) = &cfg.secrets {
-        if let Some(required) = &secrets.required {
-            for key in required {
-                if std::env::var(key).is_err() {
-                    all_missing_secrets.insert(key.clone());
-                    secret_diffs.push(format!(
-                        "  {} {} {}",
-                        "-".red(),
-                        key.bold(),
-                        "(not set in environment)".dimmed()
-                    ));
+    let required: Vec<&String> = cfg
+        .secrets
+        .iter()
+        .filter_map(|s| s.required.as_ref())
+        .flatten()
+        .collect();
+    let mut resolver = Resolver::for_config(Some(&cfg))?;
+    for key in cfg.declared_secrets() {
+        let note = match resolver.get(&key) {
+            Ok(Some(_)) => continue,
+            Ok(None) => {
+                let place = match resolver.provider_name() {
+                    "env" => "environment".to_string(),
+                    provider => format!("{provider} or environment"),
+                };
+                if required.contains(&&key) {
+                    format!("(not set in {place})")
+                } else {
+                    format!("(referenced in config, not set in {place})")
                 }
             }
-        }
-    }
-
-    // Phase 2: find_secret_refs (MCP env + agent api_key)
-    let secret_refs = cfg.find_secret_refs();
-    for ref_name in &secret_refs {
-        if std::env::var(ref_name).is_err() && !all_missing_secrets.contains(ref_name) {
-            all_missing_secrets.insert(ref_name.clone());
-            secret_diffs.push(format!(
-                "  {} {} {}",
-                "-".red(),
-                ref_name.bold(),
-                "(referenced in config, not set)".dimmed()
-            ));
-        }
+            Err(e) => format!("({e})"),
+        };
+        secret_diffs.push(format!("  {} {} {}", "-".red(), key.bold(), note.dimmed()));
+        all_missing_secrets.insert(key);
     }
 
     let secrets_count = all_missing_secrets.len();

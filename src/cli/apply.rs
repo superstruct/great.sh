@@ -1,16 +1,22 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Args as ClapArgs, ValueEnum};
 
-use crate::cli::output;
-use crate::cli::{bootstrap, tuning};
-use crate::config;
-use crate::platform::package_manager::{self, PackageManager};
-use crate::platform::runtime::{MiseManager, ProvisionAction};
-use crate::platform::{self, command_exists, Platform, PlatformInfo};
+use crate::cli::bootstrap::{self, Prerequisite};
+use crate::cli::sudo::{ensure_sudo_cached, SudoCacheResult};
+use crate::cli::{output, util};
+use crate::config::file::write_atomic;
+use crate::config::schema::{CliTool, McpConfig};
+use crate::config::{self, GreatConfig};
+use crate::mcp::{self, mcp_json_path, Change, McpJson};
+use crate::platform::package_manager::{self, Installer, Manager};
+use crate::platform::runtime::MiseManager;
+use crate::platform::tools::{self, Available, Package};
+use crate::platform::{self, command_exists, search_path, Platform, PlatformInfo, Privileges};
+use crate::vault::{Resolver, Source};
 
 // ── Nerd Font support ────────────────────────────────────────────────
 
@@ -169,184 +175,24 @@ fn copy_fonts_to_windows(home: &Path, file_prefix: &str) -> Result<()> {
     Ok(())
 }
 
-/// Install a Nerd Font appropriate for the current platform.
-/// Errors are reported but never block the rest of `great apply`.
-fn install_nerd_font(dry_run: bool, platform_info: &PlatformInfo) {
+/// Install the Nerd Font for the current platform.
+fn install_nerd_font(platform_info: &PlatformInfo) -> Result<()> {
     let spec = nerd_font_for_platform(&platform_info.platform);
-
-    if nerd_font_installed(&platform_info.platform, &spec) {
-        output::success(&format!("  {} — already installed", spec.display_name));
-        return;
+    if matches!(platform_info.platform, Platform::MacOS { .. }) {
+        let mut brew = std::process::Command::new("brew");
+        brew.args(["install", "--cask", spec.brew_cask]);
+        return package_manager::run(brew, "brew install --cask");
     }
 
-    if dry_run {
-        output::info(&format!("  {} — would install", spec.display_name));
-        return;
+    let home = dirs::home_dir().context("could not determine the home directory")?;
+    download_and_install_nerd_font(&home, &spec)?;
+    if matches!(platform_info.platform, Platform::Wsl { .. }) {
+        // The terminal runs on the Windows side and needs the font there too.
+        copy_fonts_to_windows(&home, spec.file_prefix)
+            .context("the font was installed, but could not be copied to Windows")?;
+        output::info("  You may need to select the font in your terminal settings");
     }
-
-    match &platform_info.platform {
-        Platform::MacOS { .. } => {
-            let status = std::process::Command::new("brew")
-                .args(["install", "--cask", spec.brew_cask])
-                .status();
-            match status {
-                Ok(s) if s.success() => {
-                    output::success(&format!("  {} — installed via Homebrew", spec.display_name));
-                }
-                _ => {
-                    output::error(&format!(
-                        "  {} — failed to install via brew. Run: brew install --cask {}",
-                        spec.display_name, spec.brew_cask
-                    ));
-                }
-            }
-        }
-        Platform::Wsl { .. } => {
-            let home = match dirs::home_dir() {
-                Some(h) => h,
-                None => {
-                    output::error("  Could not determine home directory for font install");
-                    return;
-                }
-            };
-            match download_and_install_nerd_font(&home, &spec) {
-                Ok(()) => {
-                    output::success(&format!("  {} — installed", spec.display_name));
-                    // Also copy to Windows side so the terminal can use them
-                    if let Err(e) = copy_fonts_to_windows(&home, spec.file_prefix) {
-                        output::warning(&format!(
-                            "  Could not copy fonts to Windows (install manually in Windows Terminal settings): {}",
-                            e
-                        ));
-                    } else {
-                        output::success("  Nerd Font files copied to Windows user fonts");
-                        output::info(
-                            "  Note: You may need to select the font in your terminal settings",
-                        );
-                    }
-                }
-                Err(e) => {
-                    output::error(&format!(
-                        "  {} — failed to install: {}",
-                        spec.display_name, e
-                    ));
-                }
-            }
-        }
-        _ => {
-            // Generic Linux
-            let home = match dirs::home_dir() {
-                Some(h) => h,
-                None => {
-                    output::error("  Could not determine home directory for font install");
-                    return;
-                }
-            };
-            match download_and_install_nerd_font(&home, &spec) {
-                Ok(()) => {
-                    output::success(&format!("  {} — installed", spec.display_name));
-                }
-                Err(e) => {
-                    output::error(&format!(
-                        "  {} — failed to install: {}",
-                        spec.display_name, e
-                    ));
-                }
-            }
-        }
-    }
-}
-
-/// Special install instructions for CLI tools that can't use a simple
-/// `brew install <name>` or `apt install <name>`.
-struct ToolInstallSpec {
-    /// Homebrew formula name (if different from the tool name in great.toml).
-    brew_name: Option<&'static str>,
-    /// npm package name for `npm install -g`.
-    npm_package: Option<&'static str>,
-    /// The binary name to check on PATH after install.
-    binary_name: &'static str,
-}
-
-/// Look up special install instructions for a CLI tool.
-fn tool_install_spec(name: &str) -> Option<ToolInstallSpec> {
-    match name {
-        "cdk" => Some(ToolInstallSpec {
-            brew_name: None,
-            npm_package: Some("aws-cdk"),
-            binary_name: "cdk",
-        }),
-        "aws" => Some(ToolInstallSpec {
-            brew_name: Some("awscli"),
-            npm_package: None,
-            binary_name: "aws",
-        }),
-        "az" => Some(ToolInstallSpec {
-            brew_name: Some("azure-cli"),
-            npm_package: None,
-            binary_name: "az",
-        }),
-        "gcloud" => Some(ToolInstallSpec {
-            brew_name: Some("google-cloud-sdk"),
-            npm_package: None,
-            binary_name: "gcloud",
-        }),
-        "pnpm" => Some(ToolInstallSpec {
-            brew_name: Some("pnpm"),
-            npm_package: Some("pnpm"),
-            binary_name: "pnpm",
-        }),
-        "uv" => Some(ToolInstallSpec {
-            brew_name: Some("uv"),
-            npm_package: None,
-            binary_name: "uv",
-        }),
-        "starship" => Some(ToolInstallSpec {
-            brew_name: Some("starship"),
-            npm_package: None,
-            binary_name: "starship",
-        }),
-        "bw" | "bitwarden-cli" => Some(ToolInstallSpec {
-            brew_name: None,
-            npm_package: Some("@bitwarden/cli"),
-            binary_name: "bw",
-        }),
-        _ => None,
-    }
-}
-
-/// Try to install a tool using its special install spec.
-/// Returns Ok(Some(method)) on success, Ok(None) if no method worked.
-fn install_with_spec(
-    spec: &ToolInstallSpec,
-    managers: &[Box<dyn PackageManager>],
-    version_opt: Option<&str>,
-) -> Result<Option<String>> {
-    // Try npm first if npm_package is specified
-    if let Some(npm_pkg) = spec.npm_package {
-        for mgr in managers {
-            if mgr.name() == "npm"
-                && mgr.install(npm_pkg, version_opt).is_ok()
-                && command_exists(spec.binary_name)
-            {
-                return Ok(Some("npm".to_string()));
-            }
-        }
-    }
-
-    // Try brew with special formula name
-    if let Some(brew_name) = spec.brew_name {
-        for mgr in managers {
-            if mgr.name() == "homebrew"
-                && mgr.install(brew_name, version_opt).is_ok()
-                && command_exists(spec.binary_name)
-            {
-                return Ok(Some("homebrew".to_string()));
-            }
-        }
-    }
-
-    Ok(None)
+    Ok(())
 }
 
 /// Provisioning categories that can be selected with `--only` or `--skip`.
@@ -416,599 +262,468 @@ fn should_apply(category: ApplyCategory, only: &[ApplyCategory], skip: &[ApplyCa
     true
 }
 
-/// Execute the `great apply` command.
-///
-/// Reads `great.toml`, detects the platform, then walks through each
-/// configuration section — runtimes (via mise), CLI tools (via package
-/// managers), MCP servers (`.mcp.json`), required secrets, and
-/// platform-specific overrides — applying or previewing changes.
-pub fn run(args: Args) -> Result<()> {
-    output::header("great apply");
-    println!();
+// ── Planning ────────────────────────────────────────────────────────────
 
-    // 1. Load config
-    let config_path = match &args.config {
-        Some(p) => std::path::PathBuf::from(p),
-        None => config::discover_config()
-            .context("no great.toml found — run `great init` to create one")?,
-    };
+/// One thing `great apply` will do.
+enum Step {
+    Prerequisite(Prerequisite),
+    Homebrew,
+    Mise,
+    Runtime {
+        name: String,
+        version: String,
+        current: Option<String>,
+    },
+    Tool(Package),
+    Docker,
+    StarshipConfig(PathBuf),
+    ShellInit {
+        profile: PathBuf,
+        line: &'static str,
+    },
+    NerdFont(&'static str),
+    ClaudeCode,
+    /// All changes to `.mcp.json`, written together.
+    McpServers(Vec<(String, Change)>),
+}
 
-    output::info(&format!("Config: {}", config_path.display()));
-    let cfg = config::load(config_path.to_str())?;
-
-    // 2. Detect platform
-    let info = platform::detect_platform_info();
-    output::info(&format!("Platform: {}", info.platform.display_detailed()));
-    println!();
-
-    if args.dry_run {
-        output::warning("Dry run mode — no changes will be made");
-        println!();
+impl Step {
+    /// The heading this step is shown under.
+    fn section(&self) -> &'static str {
+        match self {
+            Step::Prerequisite(_) | Step::Homebrew => "System Prerequisites",
+            Step::Mise | Step::Runtime { .. } => "Runtimes (via mise)",
+            Step::Tool(_) => "CLI Tools",
+            Step::Docker => "Docker",
+            Step::StarshipConfig(_) | Step::ShellInit { .. } | Step::NerdFont(_) => "Starship",
+            Step::ClaudeCode => "Claude Code",
+            Step::McpServers(_) => "MCP Servers",
+        }
     }
 
-    // Show active filter so the user knows which categories will run
-    if !args.only.is_empty() {
-        let names: Vec<&str> = args.only.iter().map(|c| c.into()).collect();
-        output::info(&format!("Filter: only {}", names.join(", ")));
-        println!();
-    } else if !args.skip.is_empty() {
-        let names: Vec<&str> = args.skip.iter().map(|c| c.into()).collect();
-        output::info(&format!("Filter: skipping {}", names.join(", ")));
-        println!();
-    }
-
-    // ── Tools category (sections 2a–2c, 3, 4, 5b, 5c, 7–10) ────────────
-    if should_apply(ApplyCategory::Tools, &args.only, &args.skip) {
-        // 2a. Pre-cache sudo credentials before any installs that need root.
-        // Note: The `needs_sudo` platform check intentionally duplicates the `needs_homebrew`
-        // match at line ~410 because sudo must be cached *before* `ensure_prerequisites()`
-        // (which runs `sudo apt-get`), and `needs_homebrew` is computed after that call.
-        let needs_sudo = !args.dry_run && {
-            let needs_homebrew = match &info.platform {
-                platform::Platform::MacOS { .. } => true,
-                platform::Platform::Linux { distro, .. }
-                | platform::Platform::Wsl { distro, .. } => {
-                    matches!(
-                        distro,
-                        platform::LinuxDistro::Ubuntu | platform::LinuxDistro::Debian
-                    )
-                }
-                _ => false,
-            };
-            (needs_homebrew && !info.capabilities.has_homebrew)
-                || bootstrap::is_apt_distro(&info.platform)
-        };
-
-        let _sudo_keepalive = if needs_sudo {
-            use crate::cli::sudo::{ensure_sudo_cached, SudoCacheResult};
-            match ensure_sudo_cached(info.is_root, args.non_interactive) {
-                SudoCacheResult::Cached(keepalive) => Some(keepalive),
-                _ => None,
-            }
-        } else {
-            None
-        };
-
-        // 2b. System prerequisites — before Homebrew since Homebrew needs curl/git/build tools.
-        bootstrap::ensure_prerequisites(args.dry_run, &info);
-
-        // 2c. Ensure Homebrew is available (primary package manager for macOS, Ubuntu, and WSL Ubuntu).
-        // Homebrew (Linuxbrew) is preferred over apt for CLI tools because it provides
-        // up-to-date versions without needing sudo. Apt is kept only as a fallback for
-        // system-level packages (e.g. docker, chrome from official repos).
-        let needs_homebrew = match &info.platform {
-            platform::Platform::MacOS { .. } => true,
-            platform::Platform::Linux { distro, .. } | platform::Platform::Wsl { distro, .. } => {
-                matches!(
-                    distro,
-                    platform::LinuxDistro::Ubuntu | platform::LinuxDistro::Debian
+    /// What the step will do, one line per change.
+    fn describe(&self) -> Vec<String> {
+        let line = match self {
+            Step::Prerequisite(p) => format!("{} — install (needed by the steps below)", p.name()),
+            Step::Homebrew => "Homebrew — install from brew.sh (needed by the tools below)".into(),
+            Step::Mise => "mise — install (manages the runtimes below)".into(),
+            Step::Runtime {
+                name,
+                version,
+                current: Some(current),
+            } => format!("{name} {version} — install (currently {current})"),
+            Step::Runtime { name, version, .. } => format!("{name} {version} — install"),
+            Step::Tool(p) => {
+                let version = match &p.version {
+                    Some(v) => format!(" {v}"),
+                    None => String::new(),
+                };
+                format!(
+                    "{}{version} — install '{}' with {}",
+                    p.tool, p.package, p.manager
                 )
             }
-            _ => false,
-        };
-
-        if needs_homebrew && !info.capabilities.has_homebrew {
-            let platform_label = match &info.platform {
-                platform::Platform::MacOS { .. } => "macOS",
-                platform::Platform::Wsl { .. } => "WSL Ubuntu",
-                _ => "Ubuntu/Debian",
-            };
-            if args.dry_run {
-                output::info(&format!(
-                    "Homebrew not found — would install (primary package manager for {})",
-                    platform_label
-                ));
-            } else {
-                output::warning(&format!(
-                    "Homebrew not found — installing (primary package manager for {})...",
-                    platform_label
-                ));
-                let status = std::process::Command::new("bash")
-                .args([
-                    "-c",
-                    "NONINTERACTIVE=1 /bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"",
-                ])
-                .status();
-                match status {
-                    Ok(s) if s.success() => {
-                        output::success("Homebrew installed successfully");
-                        // On Linux, brew is installed to /home/linuxbrew/.linuxbrew or ~/.linuxbrew.
-                        // The user's shell profile needs `eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"`
-                        // but that only takes effect in new shells. For this session, try to add it to PATH.
-                        if !matches!(info.platform, platform::Platform::MacOS { .. }) {
-                            output::info("Note: You may need to run `eval \"$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)\"` or restart your shell.");
-                        }
-                    }
-                    _ => {
-                        output::error("Failed to install Homebrew — some tools may not install");
-                        output::info(
-                        "Install manually: /bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"",
-                    );
-                    }
-                }
-            }
-            println!();
-        }
-
-        // 3. Install runtimes via mise
-        if let Some(tools) = &cfg.tools {
-            // Check if there are any runtimes to install (exclude "cli" key)
-            let has_runtimes = tools.runtimes.keys().any(|k| k != "cli");
-            if has_runtimes {
-                output::header("Runtimes (via mise)");
-
-                if args.dry_run {
-                    for (name, version) in &tools.runtimes {
-                        if name == "cli" {
-                            continue;
-                        }
-                        let current = MiseManager::installed_version(name);
-                        match current {
-                            Some(cur) if MiseManager::version_matches(version, &cur) => {
-                                output::success(&format!(
-                                    "  {} {} — already at {}",
-                                    name, version, cur
-                                ));
-                            }
-                            Some(cur) => {
-                                output::warning(&format!(
-                                    "  {} {} — currently {} (would update)",
-                                    name, version, cur
-                                ));
-                            }
-                            None => {
-                                output::info(&format!("  {} {} — would install", name, version));
-                            }
-                        }
-                    }
-                } else {
-                    // Ensure mise is available
-                    if !MiseManager::is_available() {
-                        output::warning("mise not found — installing...");
-                        if let Err(e) = MiseManager::ensure_installed() {
-                            output::error(&format!("Failed to install mise: {}", e));
-                            output::warning(
-                            "Skipping runtime installation. Install mise manually: https://mise.jdx.dev",
-                        );
-                        }
-                    }
-
-                    if MiseManager::is_available() {
-                        let results = MiseManager::provision_from_config(tools);
-                        for result in &results {
-                            match &result.action {
-                                ProvisionAction::AlreadyCorrect => {
-                                    output::success(&format!(
-                                        "  {} {} — up to date",
-                                        result.name, result.declared_version
-                                    ));
-                                }
-                                ProvisionAction::Installed => {
-                                    output::success(&format!(
-                                        "  {} {} — installed",
-                                        result.name, result.declared_version
-                                    ));
-                                }
-                                ProvisionAction::Updated => {
-                                    output::success(&format!(
-                                        "  {} {} — updated",
-                                        result.name, result.declared_version
-                                    ));
-                                }
-                                ProvisionAction::Failed(err) => {
-                                    output::error(&format!(
-                                        "  {} {} — failed: {}",
-                                        result.name, result.declared_version, err
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-                println!();
-            }
-
-            // 4. Install CLI tools via package managers (with special-case handling)
-            if let Some(cli_tools) = &tools.cli {
-                if !cli_tools.is_empty() {
-                    output::header("CLI Tools");
-                    let managers = package_manager::available_managers(args.non_interactive);
-
-                    for (name, version) in cli_tools {
-                        // Check binary name — some tools have different binary vs config names
-                        let check_name = tool_install_spec(name)
-                            .map(|s| s.binary_name)
-                            .unwrap_or(name.as_str());
-
-                        if command_exists(check_name) {
-                            output::success(&format!("  {} — already installed", name));
-                            continue;
-                        }
-
-                        if args.dry_run {
-                            output::info(&format!("  {} {} — would install", name, version));
-                            continue;
-                        }
-
-                        let version_opt = if version == "latest" {
-                            None
-                        } else {
-                            Some(version.as_str())
-                        };
-
-                        // Try special install spec first
-                        let mut installed = false;
-                        if let Some(spec) = tool_install_spec(name) {
-                            match install_with_spec(&spec, &managers, version_opt) {
-                                Ok(Some(method)) => {
-                                    output::success(&format!(
-                                        "  {} — installed via {} (special)",
-                                        name, method
-                                    ));
-                                    installed = true;
-                                }
-                                Ok(None) => {} // Fall through to generic install
-                                Err(e) => {
-                                    output::error(&format!("  {} — install error: {}", name, e));
-                                    continue;
-                                }
-                            }
-                        }
-
-                        // Fall back to generic package manager install
-                        if !installed {
-                            for mgr in &managers {
-                                match mgr.install(name, version_opt) {
-                                    Ok(()) => {
-                                        output::success(&format!(
-                                            "  {} — installed via {}",
-                                            name,
-                                            mgr.name()
-                                        ));
-                                        installed = true;
-                                        break;
-                                    }
-                                    Err(_) => continue,
-                                }
-                            }
-                        }
-
-                        if !installed {
-                            output::error(&format!(
-                                "  {} — could not install (no package manager succeeded)",
-                                name
-                            ));
-                        }
-                    }
-                    println!();
-                }
-            }
-        }
-
-        // 5b. Install bitwarden-cli if secrets provider is bitwarden and bw is missing
-        // Note: gated under `tools` (not `secrets`) because this installs a tool binary.
-        if let Some(secrets) = &cfg.secrets {
-            if secrets.provider.as_deref() == Some("bitwarden") && !command_exists("bw") {
-                if args.dry_run {
-                    output::info(
-                        "bitwarden-cli (bw) — would install (secrets provider is bitwarden)",
-                    );
-                } else {
-                    output::header("Bitwarden CLI");
-                    output::info("Secrets provider is bitwarden — installing bw CLI...");
-                    let managers = package_manager::available_managers(args.non_interactive);
-                    let spec = tool_install_spec("bw").expect("bw has install spec");
-                    match install_with_spec(&spec, &managers, None) {
-                        Ok(Some(method)) => {
-                            output::success(&format!("  bw — installed via {}", method));
-                        }
-                        _ => {
-                            output::error(
-                            "  bw — could not install. Install manually: npm install -g @bitwarden/cli",
-                        );
-                        }
-                    }
-                    println!();
-                }
-            }
-        }
-
-        // 5c. Configure Starship prompt and Nerd Font
-        let has_starship_in_config = cfg
-            .tools
-            .as_ref()
-            .and_then(|t| t.cli.as_ref())
-            .map(|cli| cli.contains_key("starship"))
-            .unwrap_or(false);
-
-        if has_starship_in_config {
-            if command_exists("starship") {
-                configure_starship(args.dry_run);
-            }
-            install_nerd_font(args.dry_run, &info);
-        }
-
-        // 7. Apply platform-specific overrides
-        if let Some(platform_cfg) = &cfg.platform {
-            let override_tools = match &info.platform {
-                platform::Platform::MacOS { .. } => platform_cfg
-                    .macos
-                    .as_ref()
-                    .and_then(|o| o.extra_tools.as_ref()),
-                platform::Platform::Wsl { .. } => platform_cfg
-                    .wsl2
-                    .as_ref()
-                    .and_then(|o| o.extra_tools.as_ref()),
-                platform::Platform::Linux { .. } => platform_cfg
-                    .linux
-                    .as_ref()
-                    .and_then(|o| o.extra_tools.as_ref()),
-                _ => None,
-            };
-
-            if let Some(extra_tools) = override_tools {
-                if !extra_tools.is_empty() {
-                    output::header("Platform-specific tools");
-                    let managers = package_manager::available_managers(args.non_interactive);
-                    for tool in extra_tools {
-                        if command_exists(tool) {
-                            output::success(&format!("  {} — already installed", tool));
-                            continue;
-                        }
-                        if args.dry_run {
-                            output::info(&format!("  {} — would install", tool));
-                            continue;
-                        }
-                        let mut installed = false;
-                        for mgr in &managers {
-                            if mgr.install(tool, None).is_ok() {
-                                output::success(&format!(
-                                    "  {} — installed via {}",
-                                    tool,
-                                    mgr.name()
-                                ));
-                                installed = true;
-                                break;
-                            }
-                        }
-                        if !installed {
-                            output::error(&format!("  {} — could not install", tool));
-                        }
-                    }
-                    println!();
-                }
-            }
-        }
-
-        // 8. Docker
-        bootstrap::ensure_docker(args.dry_run, &info);
-
-        // 9. Claude Code
-        output::header("Claude Code");
-        bootstrap::ensure_claude_code(args.dry_run);
-        println!();
-
-        // 10. System tuning (Linux/WSL only)
-        tuning::apply_system_tuning(args.dry_run, &info);
-    } // end Tools category
-
-    // ── MCP category (sections 5, 5a) ─────────────────────────────────────
-    if should_apply(ApplyCategory::Mcp, &args.only, &args.skip) {
-        let has_mcp_config = cfg.mcp.as_ref().is_some_and(|m| !m.is_empty());
-        let has_bridge_config = cfg.mcp_bridge.is_some();
-        if !has_mcp_config && !has_bridge_config {
-            output::info("  MCP Servers: none configured (add [mcp] to great.toml)");
-        }
-
-        // 5. Configure MCP servers
-        if let Some(mcps) = &cfg.mcp {
-            if !mcps.is_empty() {
-                output::header("MCP Servers");
-
-                let mcp_json_path = Path::new(".mcp.json");
-                let mut mcp_config: HashMap<String, serde_json::Value> = if mcp_json_path.exists() {
-                    let content = std::fs::read_to_string(mcp_json_path)
-                        .context("failed to read .mcp.json")?;
-                    serde_json::from_str(&content).unwrap_or_default()
-                } else {
-                    HashMap::new()
-                };
-
-                // Get the mcpServers object, or create it
-                let servers = mcp_config
-                    .entry("mcpServers".to_string())
-                    .or_insert_with(|| serde_json::json!({}));
-
-                let servers_obj = match servers.as_object_mut() {
-                    Some(obj) => obj,
-                    None => {
-                        output::error("  .mcp.json mcpServers is not an object");
-                        return Ok(());
-                    }
-                };
-
-                let mut changed = false;
-
-                for (name, mcp) in mcps {
-                    // Check if already configured
-                    if servers_obj.contains_key(name) {
-                        output::success(&format!("  {} — already configured", name));
-                        continue;
-                    }
-
-                    if args.dry_run {
-                        output::info(&format!("  {} — would configure ({})", name, mcp.command));
-                        continue;
-                    }
-
-                    // Build the MCP server config entry
-                    let mut server_entry = serde_json::json!({
-                        "command": mcp.command,
-                    });
-
-                    if let Some(args_list) = &mcp.args {
-                        server_entry["args"] = serde_json::json!(args_list);
-                    }
-
-                    // Resolve env vars — replace ${SECRET_NAME} with actual values
-                    if let Some(env) = &mcp.env {
-                        let mut resolved_env = serde_json::Map::new();
-                        for (key, value) in env {
-                            let resolved = resolve_secret_refs(value);
-                            resolved_env.insert(key.clone(), serde_json::Value::String(resolved));
-                        }
-                        server_entry["env"] = serde_json::Value::Object(resolved_env);
-                    }
-
-                    servers_obj.insert(name.clone(), server_entry);
-                    output::success(&format!("  {} — configured ({})", name, mcp.command));
-                    changed = true;
-                }
-
-                // Write .mcp.json if changed
-                if changed && !args.dry_run {
-                    let json = serde_json::to_string_pretty(&mcp_config)
-                        .context("failed to serialize .mcp.json")?;
-                    std::fs::write(mcp_json_path, json).context("failed to write .mcp.json")?;
-                    output::info("  Updated .mcp.json");
-                }
-
-                println!();
-            }
-        }
-
-        // 5a. Register MCP bridge in .mcp.json
-        if let Some(ref bridge_cfg) = cfg.mcp_bridge {
-            output::header("MCP Bridge");
-
-            let mcp_json_path = crate::mcp::project_mcp_path();
-            let mut mcp_json = crate::mcp::McpJsonConfig::load(&mcp_json_path).unwrap_or_default();
-
-            // Build desired args
-            let mut bridge_args = vec!["mcp-bridge".to_string()];
-            if let Some(ref preset) = bridge_cfg.preset {
-                bridge_args.push("--preset".to_string());
-                bridge_args.push(preset.clone());
-            }
-            if let Some(ref backends) = bridge_cfg.backends {
-                bridge_args.push("--backends".to_string());
-                bridge_args.push(backends.join(","));
-            }
-
-            let desired_entry = crate::mcp::McpServerEntry {
-                command: "great".to_string(),
-                args: Some(bridge_args.clone()),
-                env: None,
-            };
-
-            // Check if entry already exists with matching args
-            let needs_update = if let Some(existing) = mcp_json.mcp_servers.get("great-bridge") {
-                existing.args.as_ref() != Some(&bridge_args) || existing.command != "great"
-            } else {
-                true
-            };
-
-            if needs_update {
-                if args.dry_run {
-                    output::info("  great-bridge — would register in .mcp.json");
-                } else {
-                    mcp_json
-                        .mcp_servers
-                        .insert("great-bridge".to_string(), desired_entry);
-                    if let Err(e) = mcp_json.save(&mcp_json_path) {
-                        output::error(&format!(
-                            "  great-bridge — failed to write .mcp.json: {}",
-                            e
-                        ));
-                    } else {
-                        output::success("  great-bridge — registered in .mcp.json");
-                    }
-                }
-            } else {
-                output::success("  great-bridge — already registered in .mcp.json");
-            }
-
-            println!();
-        }
-    } // end Mcp category
-
-    // ── Agents category (reserved for future loop-agent file provisioning) ──
-    if should_apply(ApplyCategory::Agents, &args.only, &args.skip) {
-        // Only show the placeholder message when the user explicitly filtered categories,
-        // so unfiltered runs don't emit noise for a no-op category.
-        if !args.only.is_empty() || !args.skip.is_empty() {
-            output::info("  agents: no provisioning configured (reserved for future use)");
-        }
-        // Reserved: loop-agent file provisioning will be added here.
-    }
-
-    // ── Secrets category (section 6) ──────────────────────────────────────
-    if should_apply(ApplyCategory::Secrets, &args.only, &args.skip) {
-        // 6. Check secrets
-        if let Some(secrets) = &cfg.secrets {
-            if let Some(required) = &secrets.required {
-                let missing: Vec<&String> = required
+            Step::Docker => "Docker Engine — install from Docker's apt repository".into(),
+            Step::StarshipConfig(path) => format!("create {}", path.display()),
+            Step::ShellInit { profile, line } => format!("add `{line}` to {}", profile.display()),
+            Step::NerdFont(name) => format!("{name} — install (Starship's symbols need it)"),
+            Step::ClaudeCode => "Claude Code — install from claude.ai/install.sh".into(),
+            Step::McpServers(changes) => {
+                return changes
                     .iter()
-                    .filter(|k| std::env::var(k).is_err())
+                    .filter_map(|(name, change)| {
+                        let action = match change {
+                            Change::Add(_) => "add to",
+                            Change::Update(_) => "update in",
+                            Change::Remove => "disabled, remove from",
+                            Change::None | Change::Foreign => return None,
+                        };
+                        Some(format!("{name} — {action} .mcp.json"))
+                    })
                     .collect();
-                if !missing.is_empty() {
-                    output::header("Secrets");
-                    for key in &missing {
-                        output::warning(&format!(
-                            "  {} — not set (set via environment or `great vault set {}`)",
-                            key, key
-                        ));
-                    }
-                    println!();
-                }
             }
-        }
-    } // end Secrets category
-
-    // Summary
-    if args.dry_run {
-        output::info("Dry run complete. Run `great apply` without --dry-run to apply changes.");
-    } else {
-        output::success("Apply complete.");
+        };
+        vec![line]
     }
 
+    /// Whether the step may ask for administrator rights.
+    fn needs_root(&self, platform: &Platform) -> bool {
+        match self {
+            Step::Prerequisite(_) => platform.is_apt_distro(),
+            Step::Homebrew | Step::Docker => true,
+            Step::Tool(p) => p.manager == Manager::Apt,
+            _ => false,
+        }
+    }
+}
+
+/// Everything found out before changing anything.
+#[derive(Default)]
+struct Plan {
+    steps: Vec<Step>,
+    /// Declared things that are already in place, as `(section, text)`.
+    satisfied: Vec<(&'static str, String)>,
+    /// Declared things `great` leaves alone, with the reason.
+    warnings: Vec<String>,
+    /// Declared things `great` cannot do. Any of these stops the run.
+    problems: Vec<String>,
+}
+
+fn plan_mcp(plan: &mut Plan, cfg: &GreatConfig, config_path: &Path) -> Result<()> {
+    let path = mcp_json_path(config_path);
+    let json = McpJson::load(&path)?;
+    let mut changes = mcp::changes(cfg, &json)?;
+    let no_servers = BTreeMap::new();
+    let declared: &BTreeMap<String, McpConfig> = cfg.mcp.as_ref().unwrap_or(&no_servers);
+
+    for (name, change) in &changes {
+        let disabled = declared.get(name).is_some_and(|s| !s.is_enabled());
+        match change {
+            Change::None if disabled => {}
+            Change::None => plan
+                .satisfied
+                .push(("MCP Servers", format!("{name} — already configured"))),
+            Change::Foreign => {
+                let wanted = if disabled {
+                    "is disabled in great.toml but present in .mcp.json"
+                } else {
+                    "differs between great.toml and .mcp.json"
+                };
+                plan.warnings.push(format!(
+                    "{name} {wanted}. great did not write that entry, or it was edited since, \
+                     so it stays as it is -- delete it from .mcp.json to let great manage it"
+                ));
+            }
+            Change::Add(_) | Change::Update(_) | Change::Remove => {}
+        }
+        // Whoever wrote the entry, a secret in a commonly committed file is
+        // worth pointing out.
+        if let (Some(server), Some(entry)) = (declared.get(name), json.server(name)) {
+            for key in mcp::literal_secrets(entry, server) {
+                plan.warnings.push(format!(
+                    "{name}: {key} is stored as plain text in .mcp.json. Replace it with the \
+                     ${{NAME}} reference from great.toml, and change the secret if the file \
+                     was ever shared"
+                ));
+            }
+        }
+    }
+
+    changes.retain(|(_, c)| !matches!(c, Change::None | Change::Foreign));
+    if !changes.is_empty() {
+        plan.steps.push(Step::McpServers(changes));
+    }
     Ok(())
 }
 
-/// Configure Starship prompt: generate config file and add shell init lines.
-fn configure_starship(dry_run: bool) {
-    let home = match dirs::home_dir() {
-        Some(h) => h,
-        None => return,
+/// Whether the config declares an agent that runs in Claude Code.
+fn declares_claude(cfg: &GreatConfig) -> bool {
+    cfg.agents.iter().flatten().any(|(name, agent)| {
+        agent.enabled != Some(false)
+            && (name == "claude" || agent.provider.as_deref() == Some("anthropic"))
+    })
+}
+
+fn plan_tools(plan: &mut Plan, cfg: &GreatConfig, info: &PlatformInfo) {
+    let available = Available::detect(info, cfg.tools.as_ref());
+    let mut runtimes = Vec::new();
+    let mut packages: Vec<Package> = Vec::new();
+    let mut docker = false;
+
+    // Runtimes via mise
+    for (name, version) in cfg.tools.iter().flat_map(|t| &t.runtimes) {
+        let current = MiseManager::installed_version(name);
+        match current {
+            Some(current) if MiseManager::version_matches(version, &current) => {
+                plan.satisfied.push((
+                    "Runtimes (via mise)",
+                    format!("{name} {version} — already at {current}"),
+                ));
+            }
+            current => runtimes.push(Step::Runtime {
+                name: name.clone(),
+                version: version.clone(),
+                current,
+            }),
+        }
+    }
+
+    // CLI tools
+    let mut add = |plan: &mut Plan, name: &str, binary: &str, resolved: Result<Package, String>| {
+        if command_exists(binary) {
+            plan.satisfied
+                .push(("CLI Tools", format!("{name} — already installed")));
+            return;
+        }
+        match resolved {
+            Ok(package) if packages.iter().any(|p| p.binary == package.binary) => {}
+            Ok(package) => packages.push(package),
+            Err(problem) => plan.problems.push(problem),
+        }
+    };
+    let declared = cfg.tools.iter().filter_map(|t| t.cli.as_ref()).flatten();
+    for (name, tool) in declared {
+        let binary = tools::binary_name(name, tool);
+        let is_docker = name == "docker" && matches!(tool, CliTool::Version(_));
+        if is_docker && !command_exists("docker") && bootstrap::is_linux_like(&info.platform) {
+            if !bootstrap::can_install_docker(&info.platform) {
+                plan.problems.push(
+                    "great cannot install Docker here -- see https://docs.docker.com/get-docker/ \
+                     (under WSL, use Docker Desktop for Windows)"
+                        .into(),
+                );
+            } else if tool.version() != "latest" {
+                plan.problems.push(
+                    "great only installs the latest Docker -- set docker = \"latest\"".into(),
+                );
+            } else {
+                docker = true;
+            }
+            continue;
+        }
+        add(plan, name, binary, tools::resolve(name, tool, available));
+    }
+
+    // Tools for this platform only
+    let overrides = cfg.platform.as_ref().and_then(|p| match info.platform {
+        Platform::MacOS { .. } => p.macos.as_ref(),
+        Platform::Wsl { .. } => p.wsl2.as_ref(),
+        Platform::Linux { .. } => p.linux.as_ref(),
+        Platform::Windows { .. } | Platform::Unknown => None,
+    });
+    for tool in overrides
+        .iter()
+        .filter_map(|o| o.extra_tools.as_ref())
+        .flatten()
+    {
+        let binary = tools::extra_binary_name(tool);
+        add(plan, binary, binary, tools::resolve_extra(tool, available));
+    }
+
+    // The Bitwarden provider cannot be used without its CLI
+    if cfg.secrets.as_ref().and_then(|s| s.provider.as_deref()) == Some("bitwarden") {
+        let bw = CliTool::Version("latest".into());
+        add(plan, "bw", "bw", tools::resolve("bw", &bw, available));
+    }
+
+    // Starship's configuration, if it is declared
+    let mut starship = Vec::new();
+    let has_starship = cfg
+        .tools
+        .iter()
+        .filter_map(|t| t.cli.as_ref())
+        .any(|cli| cli.contains_key("starship"));
+    if has_starship {
+        plan_starship(plan, &mut starship, info);
+    }
+
+    let claude = declares_claude(cfg) && {
+        let installed = command_exists("claude");
+        if installed {
+            plan.satisfied
+                .push(("Claude Code", "Claude Code — already installed".into()));
+        }
+        !installed
     };
 
-    // 1. Generate ~/.config/starship.toml if it doesn't exist
-    let starship_config = home.join(".config").join("starship.toml");
-    if !starship_config.exists() {
-        if dry_run {
-            output::info("  starship — would create ~/.config/starship.toml");
+    // What those need in turn
+    let is_macos = matches!(info.platform, Platform::MacOS { .. });
+    let mut needs = Vec::new();
+    let uses_brew = packages
+        .iter()
+        .any(|p| matches!(p.manager, Manager::Brew | Manager::BrewCask))
+        || (is_macos && starship.iter().any(|s| matches!(s, Step::NerdFont(_))));
+    let homebrew = uses_brew && !available.brew;
+    if homebrew && !is_macos {
+        // On macOS, Homebrew's installer takes care of these itself.
+        needs.extend([
+            Prerequisite::Curl,
+            Prerequisite::Git,
+            Prerequisite::BuildTools,
+        ]);
+    }
+    let mise = !runtimes.is_empty() && !MiseManager::is_available();
+    let mise_by_curl = mise && !available.brew && !homebrew;
+    if (mise_by_curl || claude || docker) && !needs.contains(&Prerequisite::Curl) {
+        needs.push(Prerequisite::Curl);
+    }
+    for need in needs {
+        if need.is_installed(&info.platform) {
+            continue;
+        }
+        if info.platform.is_apt_distro() {
+            plan.steps.push(Step::Prerequisite(need));
         } else {
-            let preset = r#"# great.sh starship preset
+            plan.problems.push(format!(
+                "{} is needed but missing -- install it with your system's package manager",
+                need.name()
+            ));
+        }
+    }
+
+    if homebrew {
+        plan.steps.push(Step::Homebrew);
+    }
+    if mise {
+        plan.steps.push(Step::Mise);
+    }
+    plan.steps.extend(runtimes);
+    plan.steps.extend(packages.into_iter().map(Step::Tool));
+    if docker {
+        plan.steps.push(Step::Docker);
+    }
+    plan.steps.extend(starship);
+    if claude {
+        plan.steps.push(Step::ClaudeCode);
+    }
+}
+
+fn plan_starship(plan: &mut Plan, steps: &mut Vec<Step>, info: &PlatformInfo) {
+    let Some(home) = dirs::home_dir() else {
+        plan.problems
+            .push("could not determine the home directory to configure Starship in".into());
+        return;
+    };
+
+    let config = home.join(".config").join("starship.toml");
+    if !config.exists() {
+        steps.push(Step::StarshipConfig(config));
+    }
+
+    let shell = std::env::var("SHELL").unwrap_or_default();
+    let (profile, line) = if shell.contains("zsh") {
+        (home.join(".zshrc"), "eval \"$(starship init zsh)\"")
+    } else if shell.contains("fish") {
+        (
+            home.join(".config").join("fish").join("config.fish"),
+            "starship init fish | source",
+        )
+    } else {
+        // Default to bash
+        (home.join(".bashrc"), "eval \"$(starship init bash)\"")
+    };
+    let configured = std::fs::read(&profile)
+        .is_ok_and(|contents| String::from_utf8_lossy(&contents).contains("starship init"));
+    if configured {
+        plan.satisfied
+            .push(("Starship", "shell init already configured".into()));
+    } else {
+        steps.push(Step::ShellInit { profile, line });
+    }
+
+    let font = nerd_font_for_platform(&info.platform);
+    if nerd_font_installed(&info.platform, &font) {
+        plan.satisfied.push((
+            "Starship",
+            format!("{} — already installed", font.display_name),
+        ));
+    } else {
+        steps.push(Step::NerdFont(font.display_name));
+    }
+}
+
+impl Plan {
+    fn print(&self) {
+        let mut sections: Vec<&str> = Vec::new();
+        let used = self
+            .steps
+            .iter()
+            .map(Step::section)
+            .chain(self.satisfied.iter().map(|(section, _)| *section));
+        for section in used {
+            if !sections.contains(&section) {
+                sections.push(section);
+            }
+        }
+        for section in sections {
+            output::header(section);
+            for (_, text) in self.satisfied.iter().filter(|(s, _)| *s == section) {
+                output::success(&format!("  {text}"));
+            }
+            for step in self.steps.iter().filter(|s| s.section() == section) {
+                for line in step.describe() {
+                    output::info(&format!("  {line}"));
+                }
+            }
+            println!();
+        }
+        for warning in &self.warnings {
+            output::warning(warning);
+        }
+        for problem in &self.problems {
+            output::error(problem);
+        }
+    }
+}
+
+// ── Execution ───────────────────────────────────────────────────────────
+
+/// What the steps need to know while running.
+struct ApplyContext<'a> {
+    cfg: &'a GreatConfig,
+    config_path: &'a Path,
+    info: &'a PlatformInfo,
+    privileges: Privileges,
+    installer: Installer,
+    /// Whether questions beyond the main confirmation may be asked.
+    can_ask: bool,
+}
+
+fn execute(step: &Step, ctx: &ApplyContext<'_>) -> Result<()> {
+    match step {
+        Step::Prerequisite(p) => p.install(&ctx.info.platform, &ctx.installer),
+        Step::Homebrew => bootstrap::install_homebrew(),
+        Step::Mise => MiseManager::ensure_installed(),
+        Step::Runtime { name, version, .. } => MiseManager::install_runtime(name, version),
+        Step::Tool(p) => {
+            ctx.installer
+                .install(p.manager, &p.package, p.version.as_deref())?;
+            if !command_exists(&p.binary) {
+                bail!(
+                    "{} reported success, but there is no '{}' command on PATH",
+                    p.manager,
+                    p.binary
+                );
+            }
+            Ok(())
+        }
+        Step::Docker => {
+            bootstrap::install_docker(&ctx.installer, ctx.privileges)?;
+            bootstrap::offer_docker_group(ctx.privileges, ctx.can_ask)
+        }
+        Step::StarshipConfig(path) => {
+            require_starship()?;
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            write_atomic(path, STARSHIP_PRESET.as_bytes())
+        }
+        Step::ShellInit { profile, line } => {
+            // Without starship this line would break every new shell.
+            require_starship()?;
+            append_line(profile, line)
+        }
+        Step::NerdFont(_) => install_nerd_font(ctx.info),
+        Step::ClaudeCode => bootstrap::install_claude_code(),
+        Step::McpServers(_) => {
+            // Compare again: the file may have been edited since it was read.
+            let mut json = McpJson::load(&mcp_json_path(ctx.config_path))?;
+            for (name, change) in mcp::changes(ctx.cfg, &json)? {
+                json.apply(&name, change);
+            }
+            json.save()
+        }
+    }
+}
+
+fn require_starship() -> Result<()> {
+    if !command_exists("starship") {
+        bail!("skipped, because starship is not installed");
+    }
+    Ok(())
+}
+
+const STARSHIP_PRESET: &str = r#"# great.sh starship preset
 format = "$all"
 
 [character]
@@ -1030,122 +745,226 @@ symbol = " "
 [rust]
 symbol = " "
 "#;
-            if let Some(parent) = starship_config.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match std::fs::write(&starship_config, preset) {
-                Ok(()) => output::success("  starship — created ~/.config/starship.toml"),
-                Err(e) => output::error(&format!("  starship — failed to write config: {}", e)),
-            }
-        }
+
+fn append_line(profile: &Path, line: &str) -> Result<()> {
+    use std::io::Write;
+    if let Some(dir) = profile.parent() {
+        std::fs::create_dir_all(dir)?;
     }
-
-    // 2. Add shell init line to the user's shell profile
-    let shell = std::env::var("SHELL").unwrap_or_default();
-    let (profile_path, init_line) = if shell.contains("zsh") {
-        (home.join(".zshrc"), "eval \"$(starship init zsh)\"")
-    } else if shell.contains("fish") {
-        (
-            home.join(".config").join("fish").join("config.fish"),
-            "starship init fish | source",
-        )
-    } else {
-        // Default to bash
-        (home.join(".bashrc"), "eval \"$(starship init bash)\"")
-    };
-
-    // Check if init line already exists
-    let already_configured = profile_path
-        .exists()
-        .then(|| std::fs::read_to_string(&profile_path).unwrap_or_default())
-        .map(|content| content.contains("starship init"))
-        .unwrap_or(false);
-
-    if already_configured {
-        output::success("  starship — shell init already configured");
-    } else if dry_run {
-        output::info(&format!(
-            "  starship — would add init to {}",
-            profile_path.display()
-        ));
-    } else {
-        let line = format!("\n# Added by great.sh\n{}\n", init_line);
-        match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&profile_path)
-        {
-            Ok(mut f) => {
-                use std::io::Write;
-                if f.write_all(line.as_bytes()).is_ok() {
-                    output::success(&format!(
-                        "  starship — added init to {}",
-                        profile_path.display()
-                    ));
-                }
-            }
-            Err(e) => output::error(&format!(
-                "  starship — failed to update {}: {}",
-                profile_path.display(),
-                e
-            )),
-        }
-    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(profile)
+        .and_then(|mut f| f.write_all(format!("\n# Added by great.sh\n{line}\n").as_bytes()))
+        .with_context(|| format!("failed to update {}", profile.display()))
 }
 
-/// Replace `${SECRET_NAME}` references in a string with environment variable values.
+/// Report which declared secrets can be resolved.
 ///
-/// Scans for patterns like `${POSTGRES_URL}` and substitutes the value of the
-/// corresponding environment variable. If the variable is not set, the reference
-/// is left as-is so the user can see what is missing.
-fn resolve_secret_refs(value: &str) -> String {
-    let re = regex::Regex::new(r"\$\{([A-Z_][A-Z0-9_]*)\}").expect("valid regex");
-    re.replace_all(value, |caps: &regex::Captures| {
-        let var_name = &caps[1];
-        std::env::var(var_name).unwrap_or_else(|_| caps[0].to_string())
-    })
-    .to_string()
+/// An unset secret is for the user to fill in and only a warning; a provider
+/// that cannot answer is an error.
+fn check_secrets(cfg: &GreatConfig, dry_run: bool) -> Result<()> {
+    let declared = cfg.declared_secrets();
+    if declared.is_empty() {
+        return Ok(());
+    }
+    output::header("Secrets");
+    let provider = crate::vault::provider_for(Some(cfg))?;
+    if dry_run && !provider.is_available() {
+        output::info(&format!(
+            "  not checked: the {} command line tool is not installed",
+            provider.name()
+        ));
+        println!();
+        return Ok(());
+    }
+
+    let mut resolver = Resolver::new(provider);
+    let mut only_in_provider = false;
+    for name in declared {
+        match resolver.get(&name) {
+            Ok(Some((_, Source::Environment | Source::Provider("env")))) => {
+                output::success(&format!("  {name} — set in the environment"));
+            }
+            Ok(Some((_, Source::Provider(provider)))) => {
+                only_in_provider = true;
+                output::success(&format!("  {name} — found in {provider}"));
+            }
+            Ok(None) if resolver.provider_name() == "env" => output::warning(&format!(
+                "  {name} — not set (export it in your shell, or choose another \
+                 secrets.provider in great.toml)"
+            )),
+            Ok(None) => output::warning(&format!(
+                "  {name} — not set (store it with `great vault set {name}`, or in {})",
+                resolver.provider_name()
+            )),
+            Err(e) => {
+                output::error(&format!("  {e}"));
+                println!();
+                return Err(e.into());
+            }
+        }
+    }
+    if only_in_provider {
+        output::info(
+            "  Programs read these from their environment. Start them with: \
+             great vault run -- <command>",
+        );
+    }
+    println!();
+    Ok(())
+}
+
+/// Execute the `great apply` command.
+///
+/// Reads `great.toml`, works out what is missing, shows that plan, and after
+/// confirmation carries it out. Only what the config declares, and what those
+/// things need, is installed.
+pub fn run(args: Args) -> Result<()> {
+    output::header("great apply");
+    println!();
+
+    let config_path = match &args.config {
+        Some(p) => PathBuf::from(p),
+        None => config::discover_config()
+            .context("no great.toml found — run `great init` to create one")?,
+    };
+    output::info(&format!("Config: {}", config_path.display()));
+    let cfg = config::load(config_path.to_str())?;
+
+    let info = platform::detect_platform_info();
+    output::info(&format!("Platform: {}", info.platform.display_detailed()));
+    println!();
+
+    if args.dry_run {
+        output::warning("Dry run mode — no changes will be made");
+        println!();
+    }
+
+    // Show active filter so the user knows which categories will run
+    if !args.only.is_empty() {
+        let names: Vec<&str> = args.only.iter().map(|c| c.into()).collect();
+        output::info(&format!("Filter: only {}", names.join(", ")));
+        println!();
+    } else if !args.skip.is_empty() {
+        let names: Vec<&str> = args.skip.iter().map(|c| c.into()).collect();
+        output::info(&format!("Filter: skipping {}", names.join(", ")));
+        println!();
+    }
+    let selected = |category| should_apply(category, &args.only, &args.skip);
+
+    // Homebrew may be installed without being on this shell's PATH.
+    search_path::add_homebrew();
+
+    let mut plan = Plan::default();
+    if selected(ApplyCategory::Tools) {
+        plan_tools(&mut plan, &cfg, &info);
+    }
+    if selected(ApplyCategory::Mcp) {
+        plan_mcp(&mut plan, &cfg, &config_path)?;
+    }
+    // Only mention the empty category when the user asked about categories.
+    if selected(ApplyCategory::Agents) && !(args.only.is_empty() && args.skip.is_empty()) {
+        output::info("  agents: no provisioning configured (reserved for future use)");
+    }
+
+    plan.print();
+    if !plan.problems.is_empty() {
+        bail!(
+            "{} of the declared items cannot be provisioned; nothing was changed",
+            plan.problems.len()
+        );
+    }
+
+    if args.dry_run {
+        if selected(ApplyCategory::Secrets) {
+            // Already reported; a preview succeeds regardless.
+            let _ = check_secrets(&cfg, true);
+        }
+        output::info("Dry run complete. Run `great apply` without --dry-run to apply changes.");
+        return Ok(());
+    }
+
+    if plan.steps.is_empty() {
+        output::success("Everything declared is already in place.");
+        println!();
+    } else if !args.yes {
+        if !util::can_prompt(args.non_interactive) {
+            bail!(
+                "these changes need confirmation, and there is no terminal to ask on -- \
+                 review them with --dry-run, then run again with --yes"
+            );
+        }
+        if !util::confirm("Apply these changes?")? {
+            bail!("cancelled; nothing was changed");
+        }
+    }
+
+    let privileges = Privileges {
+        is_root: info.is_root,
+        non_interactive: args.non_interactive,
+    };
+    let ctx = ApplyContext {
+        cfg: &cfg,
+        config_path: &config_path,
+        info: &info,
+        privileges,
+        installer: Installer::new(privileges),
+        can_ask: !args.yes && util::can_prompt(args.non_interactive),
+    };
+
+    let needs_root = plan.steps.iter().any(|s| s.needs_root(&info.platform));
+    let _sudo_keepalive =
+        match needs_root.then(|| ensure_sudo_cached(info.is_root, args.non_interactive)) {
+            Some(SudoCacheResult::Cached(keepalive)) => Some(keepalive),
+            _ => None,
+        };
+
+    let mut failures: Vec<String> = Vec::new();
+    for step in &plan.steps {
+        let label = step.describe().join(", ");
+        output::info(&label);
+        match execute(step, &ctx) {
+            Ok(()) => output::success(&format!("{label}: done")),
+            Err(e) => {
+                output::error(&format!("{label}: {e:#}"));
+                failures.push(format!("{label}: {e:#}"));
+            }
+        }
+    }
+    let total = plan.steps.len();
+    if total > 0 {
+        println!();
+    }
+
+    if selected(ApplyCategory::Secrets) {
+        if let Err(e) = check_secrets(&cfg, false) {
+            failures.push(format!("secrets: {e:#}"));
+        }
+    }
+
+    if !failures.is_empty() {
+        output::header("Failed");
+        for failure in &failures {
+            output::error(&format!("  {failure}"));
+        }
+        bail!(
+            "apply did not complete: {} failed. Fix the cause and run `great apply` again; \
+             finished steps are skipped",
+            if failures.len() == 1 {
+                "1 step".to_string()
+            } else {
+                format!("{} steps", failures.len())
+            }
+        );
+    }
+    output::success("Apply complete.");
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_resolve_secret_refs_with_env() {
-        std::env::set_var("GREAT_TEST_SECRET", "hunter2");
-        let result = resolve_secret_refs("postgres://${GREAT_TEST_SECRET}@localhost");
-        assert_eq!(result, "postgres://hunter2@localhost");
-        std::env::remove_var("GREAT_TEST_SECRET");
-    }
-
-    #[test]
-    fn test_resolve_secret_refs_missing_env() {
-        let result = resolve_secret_refs("key=${DEFINITELY_NOT_SET_XYZ_12345}");
-        assert_eq!(result, "key=${DEFINITELY_NOT_SET_XYZ_12345}");
-    }
-
-    #[test]
-    fn test_resolve_secret_refs_no_refs() {
-        let result = resolve_secret_refs("plain string with no references");
-        assert_eq!(result, "plain string with no references");
-    }
-
-    #[test]
-    fn test_resolve_secret_refs_multiple() {
-        std::env::set_var("GREAT_TEST_A", "alpha");
-        std::env::set_var("GREAT_TEST_B", "beta");
-        let result = resolve_secret_refs("${GREAT_TEST_A} and ${GREAT_TEST_B}");
-        assert_eq!(result, "alpha and beta");
-        std::env::remove_var("GREAT_TEST_A");
-        std::env::remove_var("GREAT_TEST_B");
-    }
-
-    #[test]
-    fn test_resolve_secret_refs_empty_string() {
-        let result = resolve_secret_refs("");
-        assert_eq!(result, "");
-    }
 
     #[test]
     fn test_should_apply_no_filters() {

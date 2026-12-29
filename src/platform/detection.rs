@@ -202,7 +202,7 @@ fn is_wsl2() -> bool {
 ///
 /// Checks four indicators in priority order: /.dockerenv file, DOCKER_CONTAINER
 /// env var, container env var (OCI standard), and /proc/1/cgroup contents.
-fn is_container() -> bool {
+pub(super) fn is_container() -> bool {
     if std::path::Path::new("/.dockerenv").exists() {
         return true;
     }

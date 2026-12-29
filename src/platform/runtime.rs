@@ -1,26 +1,7 @@
 use anyhow::{bail, Context, Result};
 
 use super::detection::command_exists;
-
-/// Result of provisioning a single runtime.
-#[derive(Debug, Clone)]
-pub struct ProvisionResult {
-    pub name: String,
-    pub declared_version: String,
-    pub action: ProvisionAction,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProvisionAction {
-    /// Already installed at a compatible version.
-    AlreadyCorrect,
-    /// Newly installed.
-    Installed,
-    /// Updated from a different version.
-    Updated,
-    /// Installation failed.
-    Failed(String),
-}
+use super::search_path;
 
 /// Manages runtimes via the `mise` tool version manager.
 pub struct MiseManager;
@@ -64,6 +45,9 @@ impl MiseManager {
                 );
             }
         }
+
+        // The installer writes to ~/.local/bin, which may not be on PATH yet.
+        search_path::add_local_bin();
 
         // Verify it worked
         if !Self::is_available() {
@@ -111,6 +95,8 @@ impl MiseManager {
             );
         }
 
+        // Later steps may need the runtime, e.g. npm for `[tools.cli]`.
+        search_path::add_mise_shims();
         Ok(())
     }
 
@@ -157,66 +143,6 @@ impl MiseManager {
         }
         false
     }
-
-    /// Provision all runtimes from a ToolsConfig.
-    /// Skips the "cli" key which is reserved for CLI tools.
-    pub fn provision_from_config(
-        tools: &crate::config::schema::ToolsConfig,
-    ) -> Vec<ProvisionResult> {
-        let mut results = Vec::new();
-
-        for (name, declared_version) in &tools.runtimes {
-            // Skip the "cli" key — it's a sub-table, not a runtime
-            if name == "cli" {
-                continue;
-            }
-
-            let result = Self::provision_single(name, declared_version);
-            results.push(result);
-        }
-
-        results
-    }
-
-    fn provision_single(name: &str, declared_version: &str) -> ProvisionResult {
-        // Check if already installed at the right version
-        if let Some(current) = Self::installed_version(name) {
-            if Self::version_matches(declared_version, &current) {
-                return ProvisionResult {
-                    name: name.to_string(),
-                    declared_version: declared_version.to_string(),
-                    action: ProvisionAction::AlreadyCorrect,
-                };
-            }
-            // Wrong version — update
-            match Self::install_runtime(name, declared_version) {
-                Ok(()) => ProvisionResult {
-                    name: name.to_string(),
-                    declared_version: declared_version.to_string(),
-                    action: ProvisionAction::Updated,
-                },
-                Err(e) => ProvisionResult {
-                    name: name.to_string(),
-                    declared_version: declared_version.to_string(),
-                    action: ProvisionAction::Failed(e.to_string()),
-                },
-            }
-        } else {
-            // Not installed — install
-            match Self::install_runtime(name, declared_version) {
-                Ok(()) => ProvisionResult {
-                    name: name.to_string(),
-                    declared_version: declared_version.to_string(),
-                    action: ProvisionAction::Installed,
-                },
-                Err(e) => ProvisionResult {
-                    name: name.to_string(),
-                    declared_version: declared_version.to_string(),
-                    action: ProvisionAction::Failed(e.to_string()),
-                },
-            }
-        }
-    }
 }
 
 // -------------------------------------------------------------------
@@ -257,16 +183,6 @@ mod tests {
         // Boundary bug regression: prefix must end at a dot, not mid-number
         assert!(!MiseManager::version_matches("22", "220.0.0"));
         assert!(!MiseManager::version_matches("3.12", "3.120.0"));
-    }
-
-    #[test]
-    fn test_provision_action_eq() {
-        assert_eq!(
-            ProvisionAction::AlreadyCorrect,
-            ProvisionAction::AlreadyCorrect
-        );
-        assert_eq!(ProvisionAction::Installed, ProvisionAction::Installed);
-        assert_ne!(ProvisionAction::Installed, ProvisionAction::Updated);
     }
 
     // ---------------------------------------------------------------
@@ -317,38 +233,5 @@ mod tests {
     #[test]
     fn test_installed_version_does_not_panic() {
         let _ = MiseManager::installed_version("node");
-    }
-
-    // ---------------------------------------------------------------
-    // provision_from_config (exercises skip-cli logic)
-    // ---------------------------------------------------------------
-
-    #[test]
-    fn test_provision_skips_cli_key() {
-        use crate::config::schema::ToolsConfig;
-        use std::collections::HashMap;
-        let tools = ToolsConfig {
-            runtimes: {
-                let mut m = HashMap::new();
-                m.insert("cli".to_string(), "ignored".to_string());
-                m
-            },
-            cli: None,
-        };
-        let results = MiseManager::provision_from_config(&tools);
-        // The "cli" key must be skipped entirely
-        assert!(results.is_empty(), "cli key should be skipped");
-    }
-
-    #[test]
-    fn test_provision_empty_runtimes() {
-        use crate::config::schema::ToolsConfig;
-        use std::collections::HashMap;
-        let tools = ToolsConfig {
-            runtimes: HashMap::new(),
-            cli: None,
-        };
-        let results = MiseManager::provision_from_config(&tools);
-        assert!(results.is_empty());
     }
 }

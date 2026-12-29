@@ -1,21 +1,16 @@
-use crate::cli::output;
-use crate::platform::PlatformInfo;
+use std::io::Write;
+use std::process::Stdio;
 
-use super::bootstrap;
+use anyhow::{bail, Context, Result};
+
+use crate::cli::output;
+use crate::platform::package_manager::run;
+use crate::platform::Privileges;
 
 /// Minimum recommended value for inotify max_user_watches.
 const MIN_INOTIFY_WATCHES: u64 = 524_288;
 
-/// Apply system-level kernel tuning. Only runs on Linux or WSL.
-pub fn apply_system_tuning(dry_run: bool, info: &PlatformInfo) {
-    if !bootstrap::is_linux_like(&info.platform) {
-        return;
-    }
-
-    output::header("System Tuning");
-    tune_inotify_watches(dry_run);
-    println!();
-}
+const SYSCTL_CONF: &str = "/etc/sysctl.d/99-great.conf";
 
 /// Check the current inotify max_user_watches value.
 ///
@@ -31,78 +26,41 @@ pub fn check_inotify_watches() -> (Option<u64>, bool) {
     (Some(current), current >= MIN_INOTIFY_WATCHES)
 }
 
-/// Tune inotify max_user_watches if below the recommended threshold.
-fn tune_inotify_watches(dry_run: bool) {
-    let (current, sufficient) = check_inotify_watches();
-
-    let Some(current) = current else {
-        // Not on Linux — nothing to do
-        return;
-    };
-
-    if sufficient {
-        output::success(&format!(
-            "  inotify max_user_watches: {} (>= {})",
-            current, MIN_INOTIFY_WATCHES
-        ));
-        return;
+/// Raise inotify max_user_watches to the recommended value, now and at boot.
+pub fn raise_inotify_watches(privileges: Privileges) -> Result<()> {
+    if check_inotify_watches().1 {
+        return Ok(());
     }
+    let setting = format!("fs.inotify.max_user_watches={MIN_INOTIFY_WATCHES}");
+    let mut sysctl = privileges.command("sysctl");
+    sysctl.args(["-w", &setting]);
+    run(sysctl, "sysctl -w")?;
 
-    output::warning(&format!(
-        "  inotify max_user_watches: {} (below {} recommended)",
-        current, MIN_INOTIFY_WATCHES
-    ));
+    write_as_root(privileges, SYSCTL_CONF, &format!("{setting}\n"))
+        .context("the change will not survive a reboot")?;
+    output::success(&format!("  Set {setting} and saved it to {SYSCTL_CONF}"));
+    Ok(())
+}
 
-    if dry_run {
-        output::info(&format!(
-            "  Would set fs.inotify.max_user_watches = {}",
-            MIN_INOTIFY_WATCHES
-        ));
-        return;
+/// Write a system file by piping its contents to `tee` running as root.
+pub fn write_as_root(privileges: Privileges, path: &str, contents: &str) -> Result<()> {
+    let mut child = privileges
+        .command("tee")
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .with_context(|| format!("failed to write {path}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(contents.as_bytes())
+            .with_context(|| format!("failed to write {path}"))?;
     }
-
-    // Apply immediately
-    let sysctl_status = std::process::Command::new("sudo")
-        .args([
-            "sysctl",
-            "-w",
-            &format!("fs.inotify.max_user_watches={}", MIN_INOTIFY_WATCHES),
-        ])
-        .status();
-
-    match sysctl_status {
-        Ok(s) if s.success() => {
-            output::success(&format!(
-                "  Set fs.inotify.max_user_watches = {} (temporary)",
-                MIN_INOTIFY_WATCHES
-            ));
-        }
-        _ => {
-            output::error("  Failed to set inotify watches via sysctl");
-            return;
-        }
+    let status = child
+        .wait()
+        .with_context(|| format!("failed to write {path}"))?;
+    if !status.success() {
+        bail!("failed to write {path} ({status})");
     }
-
-    // Persist via sysctl.d config
-    let conf_line = format!("fs.inotify.max_user_watches = {}\n", MIN_INOTIFY_WATCHES);
-    let tee_status = std::process::Command::new("bash")
-        .args([
-            "-c",
-            &format!(
-                "echo '{}' | sudo tee /etc/sysctl.d/99-great.conf > /dev/null",
-                conf_line.trim()
-            ),
-        ])
-        .status();
-
-    match tee_status {
-        Ok(s) if s.success() => {
-            output::success("  Persisted to /etc/sysctl.d/99-great.conf");
-        }
-        _ => {
-            output::warning(
-                "  Could not persist to /etc/sysctl.d/99-great.conf (change is temporary)",
-            );
-        }
-    }
+    Ok(())
 }

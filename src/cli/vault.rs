@@ -1,10 +1,12 @@
 use std::io::BufRead;
+use std::process::Command;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Args as ClapArgs, Subcommand};
 
 use crate::cli::output;
-use crate::vault;
+use crate::config::{self, GreatConfig};
+use crate::vault::{self, prompt, Resolver, SecretProvider, SecretValue, Source};
 
 /// Arguments for the `great vault` subcommand.
 #[derive(ClapArgs)]
@@ -16,21 +18,31 @@ pub struct Args {
 /// Available vault subcommands.
 #[derive(Subcommand)]
 pub enum VaultCommand {
-    /// Verify keychain access is working
+    /// Check that the configured provider can be used
     Login,
     /// Show vault provider status
     Unlock,
-    /// Set a credential
+    /// Store a secret in the configured provider
     Set {
         /// Secret key name
         key: String,
-        /// Secret value (prompted if omitted)
+        /// Secret value. Prefer leaving it out: you are then prompted without
+        /// echo, and the value stays out of shell history and process lists
         value: Option<String>,
     },
-    /// Import credentials from a .env file or provider
+    /// Import credentials from a .env file or the environment
     Import {
-        /// Path to .env file or provider name (env, keychain)
+        /// Path to a .env file, or "env" for the current environment
         path: String,
+    },
+    /// Run a command with the project's secrets in its environment
+    ///
+    /// Resolves secrets.required and every ${NAME} referenced in great.toml,
+    /// and passes them to the command only. Example: great vault run -- claude
+    Run {
+        /// The command and its arguments
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
     },
 }
 
@@ -39,259 +51,240 @@ pub fn run(args: Args) -> Result<()> {
     match args.command {
         VaultCommand::Login => run_login(),
         VaultCommand::Unlock => run_unlock(),
-        VaultCommand::Set { key, value } => run_set(&key, value.as_deref()),
+        VaultCommand::Set { key, value } => run_set(&key, value),
         VaultCommand::Import { path } => run_import(&path),
+        VaultCommand::Run { command } => run_command(&command),
     }
 }
 
-/// Verify that the keychain provider is accessible by writing and reading a test value.
+/// The project's config, or `None` outside a project.
+fn project_config() -> Result<Option<GreatConfig>> {
+    match config::discover_config() {
+        Ok(path) => config::load(path.to_str()).map(Some),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The project's provider, if `great` can store secrets in it.
+fn writable_provider() -> Result<Box<dyn SecretProvider>> {
+    let provider = vault::provider_for(project_config()?.as_ref())?;
+    if !provider.is_writable() {
+        bail!(
+            "the '{}' provider is read-only for great -- set provider = \"keychain\" under \
+             [secrets] in great.toml, or add the secret to '{}' yourself",
+            provider.name(),
+            provider.name()
+        );
+    }
+    Ok(provider)
+}
+
+/// Verify the configured provider: a round trip where `great` can write, and a
+/// lookup where it can only read.
 fn run_login() -> Result<()> {
     output::header("Vault login");
     println!();
 
-    let providers = vault::available_providers();
-    let writable: Vec<_> = providers.iter().filter(|p| p.name() != "env").collect();
+    let provider = vault::provider_for(project_config()?.as_ref())?;
+    const TEST_KEY: &str = "__great_sh_login_test";
 
-    if writable.is_empty() {
-        output::error("No writable secret provider available.");
-        output::info("Install a keychain tool:");
-        output::info("  macOS: built-in (security command)");
-        output::info("  Linux: sudo apt install libsecret-tools");
-        return Ok(());
+    if provider.name() == "env" {
+        bail!(
+            "the 'env' provider has nothing to log in to and cannot store secrets -- \
+             set provider = \"keychain\", \"1password\" or \"bitwarden\" under [secrets] in great.toml"
+        );
     }
-
-    // Test the first writable provider
-    let provider = &writable[0];
     output::info(&format!("Testing {} provider...", provider.name()));
-
-    let test_key = "__great_sh_login_test";
-    let test_value = "ok";
-
-    match provider.set(test_key, test_value) {
-        Ok(()) => {
-            // Verify we can read it back
-            match provider.get(test_key) {
-                Ok(Some(v)) if v == test_value => {
-                    output::success(&format!(
-                        "Vault access verified via {} — secrets can be stored and retrieved.",
-                        provider.name()
-                    ));
-                }
-                Ok(_) => {
-                    output::warning("Write succeeded but read returned unexpected value.");
-                }
-                Err(e) => {
-                    output::warning(&format!("Write succeeded but read failed: {}", e));
-                }
-            }
-        }
-        Err(e) => {
-            output::error(&format!("Failed to write to {}: {}", provider.name(), e));
-            output::info("Check that your keychain/keyring is unlocked.");
-        }
+    if provider.is_writable() {
+        // Storing includes reading the value back.
+        provider.set(TEST_KEY, &SecretValue::new("ok"))?;
+        output::success(&format!(
+            "Vault access verified via {} — secrets can be stored and retrieved.",
+            provider.name()
+        ));
+    } else {
+        provider.get(TEST_KEY)?;
+        output::success(&format!(
+            "Vault access verified via {} — secrets can be read. Add new ones in {} itself.",
+            provider.name(),
+            provider.name()
+        ));
     }
-
-    // Show all available providers
-    println!();
-    output::info("Available providers:");
-    for p in &providers {
-        let status = if p.is_available() {
-            "available"
-        } else {
-            "not available"
-        };
-        output::info(&format!("  {} — {}", p.name(), status));
-    }
-
     Ok(())
 }
 
-/// Show vault provider status — keychain is always available, no unlock needed.
+/// Show which providers are installed and which one this project uses.
 fn run_unlock() -> Result<()> {
     output::header("Vault status");
     println!();
 
-    let providers = vault::available_providers();
-    output::info("Secrets are stored via system keychain (no separate unlock needed).");
-    println!();
-
-    for provider in &providers {
-        let status = if provider.is_available() {
-            "ready"
+    let current = vault::provider_for(project_config()?.as_ref())?;
+    for provider in vault::PROVIDER_NAMES
+        .iter()
+        .filter_map(|name| vault::get_provider(name))
+    {
+        let used = if provider.name() == current.name() {
+            " (used here)"
         } else {
-            "not available"
+            ""
         };
         if provider.is_available() {
-            output::success(&format!("  {} — {}", provider.name(), status));
+            output::success(&format!("  {} — installed{}", provider.name(), used));
         } else {
-            output::warning(&format!("  {} — {}", provider.name(), status));
+            output::warning(&format!("  {} — not installed{}", provider.name(), used));
         }
     }
-
+    output::info("Check access with: great vault login");
     Ok(())
 }
 
-fn run_set(key: &str, value: Option<&str>) -> Result<()> {
+fn run_set(key: &str, value: Option<String>) -> Result<()> {
     output::header(&format!("Setting secret: {}", key));
 
-    let secret_value = match value {
-        Some(v) => v.to_string(),
-        None => {
-            // Read from stdin (for piped input)
-            output::info("Enter secret value (or pipe it in):");
-            let mut buf = String::new();
-            std::io::stdin().read_line(&mut buf)?;
-            buf.trim().to_string()
+    // Before asking for a value there is nowhere to put.
+    let provider = writable_provider()?;
+
+    let value = match value {
+        Some(value) => {
+            output::warning(
+                "The value was given on the command line, where shell history and other \
+                 processes can see it. Leave it out to be prompted instead.",
+            );
+            SecretValue::new(value)
         }
+        None => prompt::read_secret(&format!("Value for {key} (hidden)"))?,
     };
-
-    if secret_value.is_empty() {
-        output::error("Secret value cannot be empty.");
-        return Ok(());
+    if value.expose().is_empty() {
+        bail!("secret value cannot be empty; nothing was stored");
     }
 
-    // Try providers in order of preference
-    let providers = vault::available_providers();
-
-    for provider in &providers {
-        // Skip env provider for set operations
-        if provider.name() == "env" {
-            continue;
-        }
-
-        match provider.set(key, &secret_value) {
-            Ok(()) => {
-                output::success(&format!("Secret '{}' stored via {}", key, provider.name()));
-                return Ok(());
-            }
-            Err(_) => continue, // Try next provider
-        }
-    }
-
-    // If no provider could store it, suggest alternatives
-    output::error("Could not store secret -- no writable provider available.");
-    output::info(&format!(
-        "Set it as an environment variable instead: export {}=<value>",
-        key
-    ));
+    provider
+        .set(key, &value)
+        .with_context(|| format!("'{key}' was not stored"))?;
+    output::success(&format!("Secret '{}' stored via {}", key, provider.name()));
     Ok(())
 }
 
-/// Import secrets from a .env file or a named provider.
-fn run_import(path: &str) -> Result<()> {
-    // Check if path is a provider name that supports listing
-    if path == "env" {
-        return import_from_env_provider();
-    }
+/// Resolve the project's secrets and run a command with them.
+fn run_command(command: &[String]) -> Result<()> {
+    let path = config::discover_config()
+        .context("great vault run needs a great.toml declaring the project's secrets")?;
+    let cfg = config::load(path.to_str())?;
 
-    if let Some(provider) = vault::get_provider(path) {
-        output::header(&format!("Importing from {}", provider.name()));
-        if !provider.is_available() {
-            output::error(&format!(
-                "{} is not available on this system.",
-                provider.name()
-            ));
-            return Ok(());
+    let mut resolver = Resolver::for_config(Some(&cfg))?;
+    let mut secrets: Vec<(String, SecretValue)> = Vec::new();
+    let mut missing = Vec::new();
+    for name in cfg.declared_secrets() {
+        match resolver.get(&name)? {
+            Some((value, Source::Provider(_))) => secrets.push((name, value)),
+            // Already in the environment the command inherits.
+            Some((_, Source::Environment)) => {}
+            None => missing.push(name),
         }
-        // 1Password and Bitwarden require interactive auth for listing.
-        // Suggest using .env file export instead.
-        output::warning(&format!(
-            "{} does not support non-interactive listing.",
-            provider.name()
-        ));
-        output::info("Export secrets to a .env file first, then import from the file:");
-        output::info("  great vault import path/to/secrets.env");
-        return Ok(());
+    }
+    if !missing.is_empty() {
+        bail!(
+            "{} not set in the '{}' provider or the environment: {} -- \
+             store with: great vault set <NAME>",
+            if missing.len() == 1 {
+                "1 secret is"
+            } else {
+                "some secrets are"
+            },
+            resolver.provider_name(),
+            missing.join(", ")
+        );
+    }
+    for name in cfg.optional_secrets() {
+        if let Some((value, Source::Provider(_))) = resolver.get(&name)? {
+            secrets.push((name, value));
+        }
     }
 
-    // Otherwise treat as a .env file path
+    let (program, args) = command.split_first().context("no command given")?;
+    let mut child = Command::new(program);
+    child.args(args);
+    for (name, value) in &secrets {
+        child.env(name, value.expose());
+    }
+    replace_process(child, program)
+}
+
+/// Become the command, so its exit code and signals are its own.
+#[cfg(unix)]
+fn replace_process(mut command: Command, program: &str) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let error = command.exec();
+    exit_not_started(program, &error)
+}
+
+#[cfg(not(unix))]
+fn replace_process(mut command: Command, program: &str) -> Result<()> {
+    match command.status() {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(error) => exit_not_started(program, &error),
+    }
+}
+
+/// Report a command that could not be started, with the shell's exit codes.
+fn exit_not_started(program: &str, error: &std::io::Error) -> Result<()> {
+    output::error(&format!("could not run '{program}': {error}"));
+    let code = if error.kind() == std::io::ErrorKind::NotFound {
+        127
+    } else {
+        126
+    };
+    std::process::exit(code);
+}
+
+/// Import secrets from a .env file or the environment.
+fn run_import(path: &str) -> Result<()> {
+    if path == "env" {
+        return import_from_environment();
+    }
+    if vault::get_provider(path).is_some() {
+        bail!(
+            "'{path}' cannot be listed -- export the secrets to a .env file and run: \
+             great vault import path/to/secrets.env"
+        );
+    }
     import_from_dotenv(path)
 }
 
-/// Import secrets from the environment — find likely API keys and store them.
-fn import_from_env_provider() -> Result<()> {
+/// Find likely credentials in the environment and store them.
+fn import_from_environment() -> Result<()> {
     output::header("Importing from environment");
     println!();
 
-    let env_provider = vault::get_provider("env").expect("env provider always exists");
-    let keys = env_provider.list(None)?;
+    const MARKERS: [&str; 4] = ["KEY", "TOKEN", "SECRET", "PASSWORD"];
+    let mut names: Vec<String> = std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .filter(|name| MARKERS.iter().any(|m| name.contains(m)))
+        .collect();
+    names.sort();
 
-    if keys.is_empty() {
+    if names.is_empty() {
         output::warning("No secret-like environment variables found.");
         output::info("Looking for variables containing KEY, TOKEN, SECRET, or PASSWORD.");
         return Ok(());
     }
+    output::info(&format!("Found {} secret-like variables:", names.len()));
 
-    output::info(&format!("Found {} secret-like variables:", keys.len()));
-
-    let providers = vault::available_providers();
-    let target = providers
-        .iter()
-        .find(|p| p.name() != "env" && p.is_available());
-
-    let target = match target {
-        Some(t) => t,
-        None => {
-            for key in &keys {
-                output::info(&format!("  {}", key));
-            }
-            output::warning("No writable provider available to import into.");
-            return Ok(());
-        }
-    };
-
-    let mut imported = 0;
-    for key in &keys {
-        if let Ok(Some(value)) = env_provider.get(key) {
-            match target.set(key, &value) {
-                Ok(()) => {
-                    output::success(&format!("  {} — imported to {}", key, target.name()));
-                    imported += 1;
-                }
-                Err(_) => {
-                    output::error(&format!("  {} — failed to import", key));
-                }
-            }
-        }
-    }
-
-    println!();
-    output::info(&format!(
-        "Imported {} of {} secrets to {}.",
-        imported,
-        keys.len(),
-        target.name()
-    ));
-
-    Ok(())
+    let entries = names
+        .into_iter()
+        .filter_map(|name| vault::env_value(&name).map(|value| (name, value)))
+        .collect();
+    store_all(entries)
 }
 
-/// Parse a .env file and store each key-value pair via the vault.
+/// Parse a .env file and store each key-value pair.
 fn import_from_dotenv(path: &str) -> Result<()> {
     output::header(&format!("Importing from {}", path));
     println!();
 
     let file = std::fs::File::open(path).context(format!("failed to open {}", path))?;
-    let reader = std::io::BufReader::new(file);
-
-    let providers = vault::available_providers();
-    let target = providers
-        .iter()
-        .find(|p| p.name() != "env" && p.is_available());
-
-    let target = match target {
-        Some(t) => t,
-        None => {
-            output::error("No writable provider available to import into.");
-            output::info("Install a keychain tool first, or use environment variables directly.");
-            return Ok(());
-        }
-    };
-
-    let mut imported = 0;
-    let mut skipped = 0;
-
-    for line in reader.lines() {
+    let mut entries = Vec::new();
+    for (index, line) in std::io::BufReader::new(file).lines().enumerate() {
         let line = line.context("failed to read line")?;
         let trimmed = line.trim();
 
@@ -303,45 +296,48 @@ fn import_from_dotenv(path: &str) -> Result<()> {
         // Strip optional 'export ' prefix
         let trimmed = trimmed.strip_prefix("export ").unwrap_or(trimmed);
 
-        // Split on first '='
-        if let Some((key, value)) = trimmed.split_once('=') {
-            let key = key.trim();
+        let parsed = trimmed.split_once('=').map(|(key, value)| {
             let value = value.trim();
-
-            // Strip quotes from value
-            let value = value
+            let unquoted = value
                 .strip_prefix('"')
                 .and_then(|v| v.strip_suffix('"'))
                 .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
                 .unwrap_or(value);
-
-            if key.is_empty() || value.is_empty() {
-                skipped += 1;
-                continue;
+            (key.trim(), unquoted)
+        });
+        match parsed {
+            Some((key, value)) if !key.is_empty() && !value.is_empty() => {
+                entries.push((key.to_string(), SecretValue::new(value)));
             }
-
-            match target.set(key, value) {
-                Ok(()) => {
-                    output::success(&format!("  {} — imported", key));
-                    imported += 1;
-                }
-                Err(e) => {
-                    output::error(&format!("  {} — failed: {}", key, e));
-                    skipped += 1;
-                }
-            }
-        } else {
-            skipped += 1;
+            // The line is not shown, as it may hold a secret.
+            _ => output::warning(&format!("  line {} — skipped, no value", index + 1)),
         }
     }
+    store_all(entries)
+}
 
+/// Store secrets one by one, failing if any could not be stored.
+fn store_all(entries: Vec<(String, SecretValue)>) -> Result<()> {
+    let provider = writable_provider()?;
+    let total = entries.len();
+    let mut failed = 0;
+    for (key, value) in entries {
+        match provider.set(&key, &value) {
+            Ok(()) => output::success(&format!("  {} — imported to {}", key, provider.name())),
+            Err(e) => {
+                output::error(&format!("  {} — failed: {}", key, e));
+                failed += 1;
+            }
+        }
+    }
     println!();
+    if failed > 0 {
+        bail!("{failed} of {total} secrets were not stored");
+    }
     output::info(&format!(
-        "Imported {} secrets to {} ({} skipped).",
-        imported,
-        target.name(),
-        skipped
+        "Imported {} secrets to {}.",
+        total,
+        provider.name()
     ));
-
     Ok(())
 }

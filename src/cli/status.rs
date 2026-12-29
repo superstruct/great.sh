@@ -2,9 +2,13 @@ use anyhow::Result;
 use clap::Args as ClapArgs;
 use serde::Serialize;
 
+use std::path::Path;
+
+use crate::cli::mcp::{command_available, project_dir};
 use crate::cli::{output, util};
-use crate::config;
-use crate::platform::{self, command_exists};
+use crate::config::{self, schema::McpEndpoint};
+use crate::platform::{self, command_exists, tools};
+use crate::vault::Resolver;
 
 // ---------------------------------------------------------------------------
 // JSON serialization structs
@@ -42,7 +46,11 @@ struct ToolStatus {
 #[derive(Serialize)]
 struct McpStatus {
     name: String,
-    command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     args: Option<Vec<String>>,
     command_available: bool,
@@ -63,6 +71,9 @@ struct AgentStatus {
 struct SecretStatus {
     name: String,
     is_set: bool,
+    /// Why the provider could not say, if it could not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -193,10 +204,12 @@ pub fn run(args: Args) -> Result<()> {
             }
 
             if let Some(cli_tools) = &tools.cli {
-                for (name, version) in cli_tools {
-                    let installed = command_exists(name);
+                for (name, tool) in cli_tools {
+                    let binary = tools::binary_name(name, tool);
+                    let version = tool.version();
+                    let installed = command_exists(binary);
                     let actual_version = if installed {
-                        util::get_command_version(name)
+                        util::get_command_version(binary)
                     } else {
                         None
                     };
@@ -229,29 +242,40 @@ pub fn run(args: Args) -> Result<()> {
         if let Some(mcps) = &cfg.mcp {
             println!();
             output::header("MCP Servers");
+            let dir = project_dir(Path::new(config_path_str.as_deref().unwrap_or_default()));
             for (name, mcp) in mcps {
-                let cmd_available = command_exists(&mcp.command);
-                if cmd_available {
-                    if args.verbose {
-                        let args_str = mcp.args.as_ref().map(|a| a.join(" ")).unwrap_or_default();
-                        let transport = mcp.transport.as_deref().unwrap_or("stdio");
-                        if args_str.is_empty() {
-                            output::success(&format!(
-                                "  {} ({} [{}])",
-                                name, mcp.command, transport
-                            ));
-                        } else {
-                            output::success(&format!(
-                                "  {} ({} {} [{}])",
-                                name, mcp.command, args_str, transport
-                            ));
-                        }
-                    } else {
-                        output::success(&format!("  {} ({})", name, mcp.command));
+                let endpoint = match mcp.endpoint() {
+                    Ok(endpoint) => endpoint,
+                    Err(e) => {
+                        output::error(&format!("  {} ({})", name, e));
+                        has_issues = true;
+                        continue;
                     }
+                };
+                if !mcp.is_enabled() {
+                    output::info(&format!("  {} (disabled)", name));
+                    continue;
+                }
+                if let McpEndpoint::Stdio { command } = endpoint {
+                    if !command_available(command, &dir) {
+                        output::error(&format!("  {} ({} -- not found)", name, command));
+                        has_issues = true;
+                        continue;
+                    }
+                }
+                if args.verbose {
+                    let mut words = vec![endpoint.describe()];
+                    if let McpEndpoint::Stdio { .. } = endpoint {
+                        words.extend(mcp.args.iter().flatten().map(String::as_str));
+                    }
+                    output::success(&format!(
+                        "  {} ({} [{}])",
+                        name,
+                        words.join(" "),
+                        endpoint.transport()
+                    ));
                 } else {
-                    output::error(&format!("  {} ({} -- not found)", name, mcp.command));
-                    has_issues = true;
+                    output::success(&format!("  {} ({})", name, endpoint.describe()));
                 }
             }
         }
@@ -261,12 +285,18 @@ pub fn run(args: Args) -> Result<()> {
             if let Some(required) = &secrets.required {
                 println!();
                 output::header("Secrets");
+                let mut resolver = Resolver::for_config(Some(cfg))?;
                 for key in required {
-                    if std::env::var(key).is_ok() {
-                        output::success(&format!("  {} -- set", key));
-                    } else {
-                        output::error(&format!("  {} -- missing", key));
-                        has_issues = true;
+                    match resolver.get(key) {
+                        Ok(Some(_)) => output::success(&format!("  {} -- set", key)),
+                        Ok(None) => {
+                            output::error(&format!("  {} -- missing", key));
+                            has_issues = true;
+                        }
+                        Err(e) => {
+                            output::error(&format!("  {} -- unknown ({})", key, e));
+                            has_issues = true;
+                        }
                     }
                 }
             }
@@ -330,17 +360,19 @@ fn run_json(
                 });
             }
             if let Some(cli_tools) = &t.cli {
-                for (name, version) in cli_tools {
-                    let installed = command_exists(name);
+                for (name, tool) in cli_tools {
+                    let binary = tools::binary_name(name, tool);
+                    let version = tool.version();
+                    let installed = command_exists(binary);
                     let actual_version = if installed {
-                        util::get_command_version(name)
+                        util::get_command_version(binary)
                     } else {
                         issues.push(format!("tool '{}' is not installed", name));
                         None
                     };
                     result.push(ToolStatus {
                         name: name.clone(),
-                        declared_version: version.clone(),
+                        declared_version: version.to_string(),
                         installed,
                         actual_version,
                     });
@@ -357,20 +389,29 @@ fn run_json(
     let mcp = if let Some(cfg) = config {
         if let Some(mcps) = cfg.mcp.as_ref() {
             let mut result = Vec::new();
+            let dir = project_dir(Path::new(config_path.unwrap_or_default()));
             for (name, m) in mcps {
-                let available = command_exists(&m.command);
-                if !available {
+                let endpoint = m.endpoint().ok();
+                let available = match endpoint {
+                    Some(McpEndpoint::Stdio { command }) => command_available(command, &dir),
+                    Some(McpEndpoint::Http { .. } | McpEndpoint::Sse { .. }) => true,
+                    None => false,
+                };
+                if !available && m.is_enabled() {
                     issues.push(format!(
                         "MCP server '{}' command '{}' not found",
-                        name, m.command
+                        name,
+                        m.command.as_deref().unwrap_or_default()
                     ));
                 }
                 result.push(McpStatus {
                     name: name.clone(),
                     command: m.command.clone(),
+                    url: m.url.clone(),
+                    enabled: m.is_enabled(),
                     args: m.args.clone(),
                     command_available: available,
-                    transport: m.transport.clone(),
+                    transport: endpoint.map(|e| e.transport().to_string()),
                 });
             }
             Some(result)
@@ -396,19 +437,24 @@ fn run_json(
     let secrets = if let Some(cfg) = config {
         if let Some(s) = cfg.secrets.as_ref() {
             if let Some(required) = s.required.as_ref() {
-                let result: Vec<SecretStatus> = required
-                    .iter()
-                    .map(|key| {
-                        let is_set = std::env::var(key).is_ok();
-                        if !is_set {
-                            issues.push(format!("required secret '{}' is missing", key));
-                        }
-                        SecretStatus {
-                            name: key.clone(),
-                            is_set,
-                        }
-                    })
-                    .collect();
+                let mut resolver = Resolver::for_config(Some(cfg))?;
+                let mut result = Vec::new();
+                for key in required {
+                    let (is_set, error) = match resolver.get(key) {
+                        Ok(found) => (found.is_some(), None),
+                        Err(e) => (false, Some(e.to_string())),
+                    };
+                    if let Some(error) = &error {
+                        issues.push(format!("required secret '{key}' is unknown: {error}"));
+                    } else if !is_set {
+                        issues.push(format!("required secret '{}' is missing", key));
+                    }
+                    result.push(SecretStatus {
+                        name: key.clone(),
+                        is_set,
+                        error,
+                    });
+                }
                 Some(result)
             } else {
                 None

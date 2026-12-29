@@ -1,10 +1,18 @@
-use anyhow::Result;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 
-use crate::cli::{bootstrap, output, tuning, util};
-use crate::config;
-use crate::platform::package_manager;
-use crate::platform::{self, command_exists, Platform, PlatformInfo};
+use crate::cli::bootstrap::{self, Prerequisite};
+use crate::cli::mcp::{command_available, project_dir};
+use crate::cli::{output, tuning, util};
+use crate::config::schema::{CliTool, McpEndpoint};
+use crate::config::{self, GreatConfig};
+use crate::mcp::{mcp_json_path, McpJson, BRIDGE_SERVER};
+use crate::platform::package_manager::Installer;
+use crate::platform::tools::{self, Available};
+use crate::platform::{self, command_exists, Platform, PlatformInfo, Privileges};
+use crate::vault::{env_value, Resolver};
 
 /// Arguments for the `great doctor` subcommand.
 #[derive(ClapArgs)]
@@ -35,16 +43,16 @@ struct FixableIssue {
 
 /// Actions the doctor can take to fix an issue.
 enum FixAction {
-    /// Install a tool via package managers. `binary` is the command to check on PATH.
-    InstallTool { binary: String, brew_name: String },
+    /// Install a tool from the table of known packages.
+    InstallTool { name: String },
     /// Install Homebrew itself.
     InstallHomebrew,
     /// Create the ~/.claude/ directory.
     CreateClaudeDir,
     /// Add ~/.local/bin to PATH in shell profile.
     AddLocalBinToPath,
-    /// Install a system prerequisite (curl, git, build-essential, unzip).
-    InstallSystemPrerequisite { name: String },
+    /// Install a system prerequisite (curl, git, build tools, unzip).
+    InstallSystemPrerequisite(Prerequisite),
     /// Install Docker CE via official apt repository.
     InstallDocker,
     /// Install Claude Code via the official installer.
@@ -85,14 +93,16 @@ pub fn run(args: Args) -> Result<()> {
     let loaded_config = check_config(&mut result);
 
     // 7. MCP server checks (only if config was loaded successfully)
-    if let Some(ref cfg) = loaded_config {
-        check_mcp_servers(&mut result, cfg);
+    if let Some((ref path, ref cfg)) = loaded_config {
+        check_mcp_servers(&mut result, cfg, path);
     }
 
     // 7b. MCP Bridge backend checks (always check -- auto-approve warning
     // should appear even without [mcp-bridge] config when Claude is on PATH)
-    let bridge_cfg = loaded_config.as_ref().and_then(|c| c.mcp_bridge.as_ref());
-    check_mcp_bridge(&mut result, bridge_cfg);
+    check_mcp_bridge(
+        &mut result,
+        loaded_config.as_ref().map(|(p, c)| (p.as_path(), c)),
+    );
 
     // 8. Shell check
     check_shell(&mut result);
@@ -104,7 +114,6 @@ pub fn run(args: Args) -> Result<()> {
     if args.fix && !result.fixable.is_empty() {
         println!();
         output::header("Auto-fix");
-        let managers = package_manager::available_managers(args.non_interactive);
 
         // Pre-cache sudo if any fix might need it.
         let has_sudo_fix = result.fixable.iter().any(|issue| {
@@ -127,105 +136,21 @@ pub fn run(args: Args) -> Result<()> {
             None
         };
 
+        let privileges = Privileges {
+            is_root: info.is_root,
+            non_interactive: args.non_interactive,
+        };
+        let installer = Installer::new(privileges);
         let mut fixed = 0;
 
         for issue in &result.fixable {
             output::info(&format!("Fixing: {}", issue.description));
-            match &issue.action {
-                FixAction::InstallTool { binary, brew_name } => {
-                    let mut ok = false;
-                    for mgr in &managers {
-                        if mgr.install(brew_name, None).is_ok() && command_exists(binary) {
-                            output::success(&format!(
-                                "  {} — installed via {}",
-                                binary,
-                                mgr.name()
-                            ));
-                            ok = true;
-                            fixed += 1;
-                            break;
-                        }
-                    }
-                    if !ok {
-                        output::error(&format!("  {} — could not install", binary));
-                    }
-                }
-                FixAction::InstallHomebrew => {
-                    let status = std::process::Command::new("bash")
-                        .args(["-c", "NONINTERACTIVE=1 /bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""])
-                        .status();
-                    match status {
-                        Ok(s) if s.success() => {
-                            output::success("  Homebrew — installed");
-                            fixed += 1;
-                        }
-                        _ => output::error("  Homebrew — install failed"),
-                    }
-                }
-                FixAction::CreateClaudeDir => {
-                    if let Some(home) = dirs::home_dir() {
-                        let claude_dir = home.join(".claude");
-                        match std::fs::create_dir_all(&claude_dir) {
-                            Ok(()) => {
-                                output::success("  ~/.claude/ — created");
-                                fixed += 1;
-                            }
-                            Err(e) => output::error(&format!("  ~/.claude/ — failed: {}", e)),
-                        }
-                    }
-                }
-                FixAction::AddLocalBinToPath => {
-                    if let Some(home) = dirs::home_dir() {
-                        let shell = std::env::var("SHELL").unwrap_or_default();
-                        let profile = if shell.contains("zsh") {
-                            home.join(".zshrc")
-                        } else {
-                            home.join(".bashrc")
-                        };
-                        let line = "\n# Added by great doctor --fix\nexport PATH=\"$HOME/.local/bin:$PATH\"\n";
-                        match std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&profile)
-                        {
-                            Ok(mut f) => {
-                                use std::io::Write;
-                                if f.write_all(line.as_bytes()).is_ok() {
-                                    output::success(&format!(
-                                        "  Added ~/.local/bin to PATH in {}",
-                                        profile.display()
-                                    ));
-                                    fixed += 1;
-                                }
-                            }
-                            Err(e) => output::error(&format!("  Failed: {}", e)),
-                        }
-                    }
-                }
-                FixAction::InstallSystemPrerequisite { name } => {
-                    match name.as_str() {
-                        "curl" => bootstrap::ensure_curl(false, &info.platform),
-                        "git" => bootstrap::ensure_git(false, &info.platform),
-                        "build-essential" => {
-                            bootstrap::ensure_build_essential(false, &info.platform)
-                        }
-                        "unzip" => bootstrap::ensure_unzip(false, &info.platform),
-                        _ => output::error(&format!("  Unknown prerequisite: {}", name)),
-                    }
+            match apply_fix(&issue.action, &info, privileges, &installer) {
+                Ok(()) => {
+                    output::success(&format!("  {} — done", issue.description));
                     fixed += 1;
                 }
-                FixAction::InstallDocker => {
-                    bootstrap::ensure_docker(false, &info);
-                    fixed += 1;
-                }
-                FixAction::InstallClaudeCode => {
-                    bootstrap::ensure_claude_code(false);
-                    fixed += 1;
-                }
-                FixAction::FixInotifyWatches => {
-                    tuning::apply_system_tuning(false, &info);
-                    fixed += 1;
-                }
+                Err(e) => output::error(&format!("  {} — {:#}", issue.description, e)),
             }
         }
 
@@ -268,6 +193,63 @@ pub fn run(args: Args) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Carry out one fix.
+fn apply_fix(
+    action: &FixAction,
+    info: &PlatformInfo,
+    privileges: Privileges,
+    installer: &Installer,
+) -> Result<()> {
+    match action {
+        FixAction::InstallTool { name } => {
+            if command_exists(name) {
+                return Ok(()); // An earlier fix provided it, as node does npm.
+            }
+            let latest = CliTool::Version("latest".into());
+            let package = tools::resolve(name, &latest, Available::detect(info, None))
+                .map_err(anyhow::Error::msg)?;
+            installer.install(package.manager, &package.package, None)?;
+            if !command_exists(name) {
+                bail!("installed with {}, but not on PATH", package.manager);
+            }
+            Ok(())
+        }
+        FixAction::InstallHomebrew => bootstrap::install_homebrew(),
+        FixAction::CreateClaudeDir => {
+            let home = dirs::home_dir().context("could not determine the home directory")?;
+            std::fs::create_dir_all(home.join(".claude")).context("failed to create ~/.claude")
+        }
+        FixAction::AddLocalBinToPath => add_local_bin_to_profile(),
+        FixAction::InstallSystemPrerequisite(prerequisite) => {
+            prerequisite.install(&info.platform, installer)
+        }
+        FixAction::InstallDocker => bootstrap::install_docker_for_doctor(info, privileges),
+        FixAction::InstallClaudeCode => bootstrap::install_claude_code(),
+        FixAction::FixInotifyWatches => tuning::raise_inotify_watches(privileges),
+    }
+}
+
+fn add_local_bin_to_profile() -> Result<()> {
+    use std::io::Write;
+    let home = dirs::home_dir().context("could not determine the home directory")?;
+    let shell = std::env::var("SHELL").unwrap_or_default();
+    let profile = if shell.contains("zsh") {
+        home.join(".zshrc")
+    } else {
+        home.join(".bashrc")
+    };
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&profile)
+        .and_then(|mut f| {
+            f.write_all(
+                b"\n# Added by great doctor --fix\nexport PATH=\"$HOME/.local/bin:$PATH\"\n",
+            )
+        })
+        .with_context(|| format!("failed to update {}", profile.display()))
 }
 
 fn pass(result: &mut DiagnosticResult, msg: &str) {
@@ -373,28 +355,22 @@ fn check_platform(result: &mut DiagnosticResult) {
 fn check_essential_tools(result: &mut DiagnosticResult) {
     output::header("Essential Tools");
 
-    // (binary, display name, brew formula, install hint)
-    let essential: &[(&str, &str, &str, &str)] = &[
+    // (binary, display name, install hint)
+    let essential: &[(&str, &str, &str)] = &[
         (
             "git",
             "Git version control",
-            "git",
             "https://git-scm.com/downloads",
         ),
-        ("curl", "curl HTTP client", "curl", "brew install curl"),
-        ("gh", "GitHub CLI", "gh", "brew install gh"),
-        (
-            "node",
-            "Node.js runtime",
-            "node",
-            "https://nodejs.org or use mise",
-        ),
-        ("npm", "npm package manager", "npm", "Comes with Node.js"),
-        ("pnpm", "pnpm package manager", "pnpm", "brew install pnpm"),
-        ("cargo", "Rust toolchain", "rustup", "https://rustup.rs"),
+        ("curl", "curl HTTP client", "brew install curl"),
+        ("gh", "GitHub CLI", "brew install gh"),
+        ("node", "Node.js runtime", "https://nodejs.org or use mise"),
+        ("npm", "npm package manager", "Comes with Node.js"),
+        ("pnpm", "pnpm package manager", "brew install pnpm"),
+        ("cargo", "Rust toolchain", "https://rustup.rs"),
     ];
 
-    for (cmd, name, brew_name, install_hint) in essential {
+    for (cmd, name, install_hint) in essential {
         if command_exists(cmd) {
             let version = util::get_command_version(cmd);
             let ver_str = version.as_deref().unwrap_or("version unknown");
@@ -407,8 +383,7 @@ fn check_essential_tools(result: &mut DiagnosticResult) {
             result.fixable.push(FixableIssue {
                 description: format!("Install {}", name),
                 action: FixAction::InstallTool {
-                    binary: cmd.to_string(),
-                    brew_name: brew_name.to_string(),
+                    name: cmd.to_string(),
                 },
             });
         }
@@ -426,12 +401,12 @@ fn check_essential_tools(result: &mut DiagnosticResult) {
 
     // Recommended extras
     let recommended = [
-        ("bat", "bat (cat with syntax highlighting)", "bat"),
-        ("uv", "uv (fast Python package manager)", "uv"),
-        ("deno", "Deno runtime", "deno"),
-        ("starship", "Starship prompt", "starship"),
+        ("bat", "bat (cat with syntax highlighting)"),
+        ("uv", "uv (fast Python package manager)"),
+        ("deno", "Deno runtime"),
+        ("starship", "Starship prompt"),
     ];
-    for (cmd, name, brew_name) in &recommended {
+    for (cmd, name) in &recommended {
         if command_exists(cmd) {
             pass(result, &format!("{}: installed", name));
         } else {
@@ -439,8 +414,7 @@ fn check_essential_tools(result: &mut DiagnosticResult) {
             result.fixable.push(FixableIssue {
                 description: format!("Install {}", name),
                 action: FixAction::InstallTool {
-                    binary: cmd.to_string(),
-                    brew_name: brew_name.to_string(),
+                    name: cmd.to_string(),
                 },
             });
         }
@@ -480,7 +454,7 @@ fn check_ai_agents(result: &mut DiagnosticResult) {
     ];
 
     for (key, name) in &api_keys {
-        if std::env::var(key).is_ok() {
+        if env_value(key).is_some() {
             pass(result, &format!("{}: set", name));
         } else {
             warn(result, &format!("{}: not set ({})", name, key));
@@ -490,7 +464,7 @@ fn check_ai_agents(result: &mut DiagnosticResult) {
     println!();
 }
 
-fn check_config(result: &mut DiagnosticResult) -> Option<config::GreatConfig> {
+fn check_config(result: &mut DiagnosticResult) -> Option<(PathBuf, GreatConfig)> {
     output::header("Configuration");
 
     let loaded_config = match config::discover_config() {
@@ -510,7 +484,8 @@ fn check_config(result: &mut DiagnosticResult) -> Option<config::GreatConfig> {
                     return None;
                 }
             };
-            match config::load(Some(path_str)) {
+            let loaded = config::load(Some(path_str));
+            match loaded {
                 Ok(cfg) => {
                     pass(result, "great.toml: valid syntax");
                     // Note: config::load() already validates and bails on errors,
@@ -526,22 +501,11 @@ fn check_config(result: &mut DiagnosticResult) -> Option<config::GreatConfig> {
                             }
                         }
                     }
-                    // Check secret references
-                    let refs = cfg.find_secret_refs();
-                    for secret_ref in &refs {
-                        if std::env::var(secret_ref).is_ok() {
-                            pass(result, &format!("Secret ${{{}}}: resolved", secret_ref));
-                        } else {
-                            fail(
-                                result,
-                                &format!("Secret ${{{}}}: not set in environment", secret_ref),
-                            );
-                        }
-                    }
-                    Some(cfg)
+                    check_secrets(result, &cfg);
+                    Some((path, cfg))
                 }
                 Err(e) => {
-                    fail(result, &format!("great.toml: parse error — {}", e));
+                    fail(result, &format!("great.toml: parse error — {:#}", e));
                     None
                 }
             }
@@ -574,8 +538,41 @@ fn check_config(result: &mut DiagnosticResult) -> Option<config::GreatConfig> {
     loaded_config
 }
 
+/// Check that every declared secret can be resolved through the provider.
+fn check_secrets(result: &mut DiagnosticResult, cfg: &GreatConfig) {
+    let declared = cfg.declared_secrets();
+    if declared.is_empty() {
+        return;
+    }
+    let mut resolver = match Resolver::for_config(Some(cfg)) {
+        Ok(resolver) => resolver,
+        Err(e) => {
+            fail(result, &format!("Secrets: {}", e));
+            return;
+        }
+    };
+    for name in declared {
+        match resolver.get(&name) {
+            Ok(Some(_)) => pass(result, &format!("Secret {}: resolved", name)),
+            Ok(None) => fail(
+                result,
+                &format!(
+                    "Secret {}: not set (secrets provider: {})",
+                    name,
+                    resolver.provider_name()
+                ),
+            ),
+            Err(e) => {
+                // The provider itself is the problem; once is enough.
+                fail(result, &format!("Secrets: {}", e));
+                return;
+            }
+        }
+    }
+}
+
 /// Check that MCP server commands declared in great.toml are available on PATH.
-fn check_mcp_servers(result: &mut DiagnosticResult, cfg: &config::GreatConfig) {
+fn check_mcp_servers(result: &mut DiagnosticResult, cfg: &GreatConfig, config_path: &Path) {
     let mcps = match &cfg.mcp {
         Some(m) if !m.is_empty() => m,
         _ => return,
@@ -590,17 +587,25 @@ fn check_mcp_servers(result: &mut DiagnosticResult, cfg: &config::GreatConfig) {
             continue;
         }
 
-        if command_exists(&mcp.command) {
-            let transport = mcp.transport.as_deref().unwrap_or("stdio");
-            pass(
+        match mcp.endpoint() {
+            Err(e) => fail(result, &format!("{}: {}", name, e)),
+            Ok(McpEndpoint::Stdio { command })
+                if !command_available(command, &project_dir(config_path)) =>
+            {
+                fail(
+                    result,
+                    &format!("{}: command '{}' not found on PATH", name, command),
+                );
+            }
+            Ok(endpoint) => pass(
                 result,
-                &format!("{}: {} found [{}]", name, mcp.command, transport),
-            );
-        } else {
-            fail(
-                result,
-                &format!("{}: command '{}' not found on PATH", name, mcp.command),
-            );
+                &format!(
+                    "{}: {} [{}]",
+                    name,
+                    endpoint.describe(),
+                    endpoint.transport()
+                ),
+            ),
         }
     }
 
@@ -608,11 +613,9 @@ fn check_mcp_servers(result: &mut DiagnosticResult, cfg: &config::GreatConfig) {
 }
 
 /// Check MCP bridge backend availability, auto-approve status, and .mcp.json registration.
-fn check_mcp_bridge(
-    result: &mut DiagnosticResult,
-    bridge_config: Option<&crate::config::schema::McpBridgeConfig>,
-) {
+fn check_mcp_bridge(result: &mut DiagnosticResult, project: Option<(&Path, &GreatConfig)>) {
     use crate::mcp::bridge::backends::all_backend_specs;
+    let bridge_config = project.and_then(|(_, cfg)| cfg.mcp_bridge.as_ref());
 
     output::header("MCP Bridge");
 
@@ -626,7 +629,7 @@ fn check_mcp_bridge(
                     pass(result, &format!("{}: installed", display_name));
                 }
                 Some(env_var) => {
-                    if std::env::var(env_var).is_ok() {
+                    if env_value(env_var).is_some() {
                         pass(
                             result,
                             &format!("{}: installed, {} set", display_name, env_var),
@@ -670,16 +673,16 @@ fn check_mcp_bridge(
     }
 
     // Check .mcp.json registration -- only if bridge is configured
-    if bridge_config.is_some() {
-        let mcp_path = crate::mcp::project_mcp_path();
-        let mcp_json = crate::mcp::McpJsonConfig::load(&mcp_path).unwrap_or_default();
-        if mcp_json.has_server("great-bridge") {
-            pass(result, "great-bridge: registered in .mcp.json");
-        } else {
-            warn(
+    if let Some((config_path, _)) = project.filter(|_| bridge_config.is_some()) {
+        match McpJson::load(&mcp_json_path(config_path)) {
+            Err(e) => fail(result, &format!("{:#}", e)),
+            Ok(json) if json.server(BRIDGE_SERVER).is_some() => {
+                pass(result, "great-bridge: registered in .mcp.json");
+            }
+            Ok(_) => warn(
                 result,
                 "great-bridge: not in .mcp.json — run `great apply` to register",
-            );
+            ),
         }
     }
 
@@ -721,9 +724,7 @@ fn check_system_prerequisites(result: &mut DiagnosticResult, info: &PlatformInfo
         fail(result, "curl: not found");
         result.fixable.push(FixableIssue {
             description: "Install curl".to_string(),
-            action: FixAction::InstallSystemPrerequisite {
-                name: "curl".to_string(),
-            },
+            action: FixAction::InstallSystemPrerequisite(Prerequisite::Curl),
         });
     }
 
@@ -734,21 +735,13 @@ fn check_system_prerequisites(result: &mut DiagnosticResult, info: &PlatformInfo
         fail(result, "git: not found");
         result.fixable.push(FixableIssue {
             description: "Install git".to_string(),
-            action: FixAction::InstallSystemPrerequisite {
-                name: "git".to_string(),
-            },
+            action: FixAction::InstallSystemPrerequisite(Prerequisite::Git),
         });
     }
 
     // build-essential / Xcode CLI tools
     if matches!(info.platform, Platform::MacOS { .. }) {
-        let has_xcode = std::process::Command::new("xcode-select")
-            .arg("-p")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let has_xcode = Prerequisite::BuildTools.is_installed(&info.platform);
         if has_xcode {
             pass(result, "Xcode CLI tools: installed");
         } else {
@@ -758,19 +751,11 @@ fn check_system_prerequisites(result: &mut DiagnosticResult, info: &PlatformInfo
             );
             result.fixable.push(FixableIssue {
                 description: "Install Xcode CLI tools".to_string(),
-                action: FixAction::InstallSystemPrerequisite {
-                    name: "build-essential".to_string(),
-                },
+                action: FixAction::InstallSystemPrerequisite(Prerequisite::BuildTools),
             });
         }
-    } else if bootstrap::is_apt_distro(&info.platform) {
-        let has_be = std::process::Command::new("dpkg")
-            .args(["-s", "build-essential"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+    } else if info.platform.is_apt_distro() {
+        let has_be = Prerequisite::BuildTools.is_installed(&info.platform);
         if has_be {
             pass(result, "build-essential: installed");
         } else {
@@ -780,9 +765,7 @@ fn check_system_prerequisites(result: &mut DiagnosticResult, info: &PlatformInfo
             );
             result.fixable.push(FixableIssue {
                 description: "Install build-essential".to_string(),
-                action: FixAction::InstallSystemPrerequisite {
-                    name: "build-essential".to_string(),
-                },
+                action: FixAction::InstallSystemPrerequisite(Prerequisite::BuildTools),
             });
         }
     }
@@ -794,9 +777,7 @@ fn check_system_prerequisites(result: &mut DiagnosticResult, info: &PlatformInfo
         fail(result, "unzip: not found");
         result.fixable.push(FixableIssue {
             description: "Install unzip".to_string(),
-            action: FixAction::InstallSystemPrerequisite {
-                name: "unzip".to_string(),
-            },
+            action: FixAction::InstallSystemPrerequisite(Prerequisite::Unzip),
         });
     }
 
@@ -836,9 +817,7 @@ fn check_docker(result: &mut DiagnosticResult, info: &PlatformInfo) {
         fail(result, msg);
 
         // Only offer auto-fix on apt-based Linux (not WSL or macOS — those need GUI apps)
-        if bootstrap::is_apt_distro(&info.platform)
-            && !matches!(info.platform, Platform::Wsl { .. })
-        {
+        if bootstrap::can_install_docker(&info.platform) {
             result.fixable.push(FixableIssue {
                 description: "Install Docker CE".to_string(),
                 action: FixAction::InstallDocker,

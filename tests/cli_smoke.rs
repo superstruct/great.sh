@@ -568,7 +568,8 @@ name = "test"
         .stderr(predicate::str::contains("No MCP servers declared"));
 }
 
-/// AC4: No name, servers exist -> tests all (no crash, shows header)
+/// AC4: No name, servers exist -> tests all; a program that is not an MCP
+/// server fails the test
 #[test]
 fn mcp_test_no_name_with_servers_tests_all() {
     let dir = TempDir::new().unwrap();
@@ -589,8 +590,10 @@ args = ["hello"]
         .current_dir(dir.path())
         .args(["mcp", "test"])
         .assert()
-        .success()
-        .stderr(predicate::str::contains("Testing MCP Servers"));
+        .failure()
+        .stderr(predicate::str::contains("Testing MCP Servers"))
+        .stderr(predicate::str::contains("test-echo"))
+        .stderr(predicate::str::contains("1 of 1 MCP servers failed"));
 }
 
 // -----------------------------------------------------------------------
@@ -809,7 +812,7 @@ ripgrep = "latest"
 }
 
 #[test]
-fn apply_dry_run_shows_prerequisites() {
+fn apply_dry_run_with_nothing_declared_plans_nothing() {
     let dir = TempDir::new().unwrap();
     std::fs::write(
         dir.path().join("great.toml"),
@@ -822,7 +825,7 @@ fn apply_dry_run_shows_prerequisites() {
         .args(["apply", "--dry-run"])
         .assert()
         .success()
-        .stderr(predicate::str::contains("System Prerequisites"));
+        .stderr(predicate::str::contains("install").not());
 }
 
 #[test]

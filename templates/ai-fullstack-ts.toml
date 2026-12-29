@@ -16,7 +16,7 @@ starship = "latest"
 
 [agents.claude]
 provider = "anthropic"
-model = "claude-sonnet-5"
+model = "sonnet"
 
 [mcp.filesystem]
 command = "npx"

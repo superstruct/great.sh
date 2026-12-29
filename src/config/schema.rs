@@ -1,6 +1,8 @@
-use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::config::refs;
+use crate::platform::package_manager::Manager;
 
 /// Top-level great.toml configuration.
 ///
@@ -14,9 +16,9 @@ pub struct GreatConfig {
     /// Tool versions and CLI tool declarations.
     pub tools: Option<ToolsConfig>,
     /// Named AI agent configurations.
-    pub agents: Option<HashMap<String, AgentConfig>>,
+    pub agents: Option<BTreeMap<String, AgentConfig>>,
     /// Named MCP (Model Context Protocol) server configurations.
-    pub mcp: Option<HashMap<String, McpConfig>>,
+    pub mcp: Option<BTreeMap<String, McpConfig>>,
     /// Secret/credential management configuration.
     pub secrets: Option<SecretsConfig>,
     /// Platform-specific overrides (macOS, Linux, WSL2).
@@ -45,6 +47,16 @@ pub struct ProjectConfig {
 /// `great template apply`. This lets domain-specific templates pull in the
 /// CLI tools they need.
 ///
+/// A `[tools.cli]` value is normally just a version. That works for the tools
+/// `great` knows how to install (see `platform::tools`); any other tool has to
+/// say where it comes from, because the same name often belongs to unrelated
+/// packages in different registries:
+///
+/// ```toml
+/// [tools.cli]
+/// my-tool = { manager = "npm", package = "@scope/my-tool", version = "1.2.3", binary = "mytool" }
+/// ```
+///
 /// Example:
 /// ```toml
 /// [tools]
@@ -61,9 +73,9 @@ pub struct ProjectConfig {
 /// starship = "latest"
 /// # Cloud CLIs
 /// aws = "latest"
-/// cdk = "latest"          # installed via npm (npm i -g aws-cdk)
-/// az = "latest"           # installed as brew install azure-cli
-/// gcloud = "latest"       # installed as brew install google-cloud-sdk
+/// cdk = "latest"          # npm package aws-cdk
+/// az = "latest"           # Homebrew cask azure-cli (macOS)
+/// gcloud = "latest"       # Homebrew cask gcloud-cli (macOS)
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ToolsConfig {
@@ -71,9 +83,64 @@ pub struct ToolsConfig {
     /// These are collected via `#[serde(flatten)]` from any top-level key
     /// in the `[tools]` table that is not `cli`.
     #[serde(flatten)]
-    pub runtimes: HashMap<String, String>,
-    /// CLI tools under `[tools.cli]`, each with a version string.
-    pub cli: Option<HashMap<String, String>>,
+    pub runtimes: BTreeMap<String, String>,
+    /// CLI tools under `[tools.cli]`: a version, or an explicit package.
+    pub cli: Option<BTreeMap<String, CliTool>>,
+}
+
+/// One `[tools.cli]` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    untagged,
+    expecting = "expected a version string such as \"latest\", or a table such as \
+                 { manager = \"npm\", package = \"some-package\", version = \"1.2.3\", binary = \"cmd\" } \
+                 where manager is brew, brew-cask, npm, apt or cargo, and version and binary are optional"
+)]
+pub enum CliTool {
+    /// Version of a tool `great` knows how to install (`"latest"` for any).
+    Version(String),
+    /// Exactly which package to install, and from which manager.
+    Package(PackageSpec),
+}
+
+impl CliTool {
+    /// The declared version, `"latest"` when none was given.
+    pub fn version(&self) -> &str {
+        match self {
+            CliTool::Version(v) => v,
+            CliTool::Package(p) => p.version.as_deref().unwrap_or("latest"),
+        }
+    }
+}
+
+/// An explicitly named package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackageSpec {
+    /// The package manager to install from.
+    pub manager: Manager,
+    /// The package's name in that manager.
+    pub package: String,
+    /// Version to install; the manager's current version when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Command the package provides, when it differs from the tool's name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary: Option<String>,
+}
+
+/// One entry of a platform's `extra_tools`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    untagged,
+    expecting = "expected the name of a known tool, or a table such as \
+                 { manager = \"brew\", package = \"some-package\", binary = \"cmd\" }"
+)]
+pub enum ExtraTool {
+    /// Name of a tool `great` knows how to install.
+    Name(String),
+    /// Exactly which package to install, and from which manager.
+    Package(PackageSpec),
 }
 
 /// Configuration for a named AI agent.
@@ -92,22 +159,101 @@ pub struct AgentConfig {
 }
 
 /// Configuration for a named MCP (Model Context Protocol) server.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// A server is either a local process (`command`, with `args` and `env`) or a
+/// remote endpoint (`url`, with `headers`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct McpConfig {
-    /// The command to run the MCP server.
-    pub command: String,
+    /// The command that starts a local server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
     /// Arguments to pass to the command.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub args: Option<Vec<String>>,
     /// Environment variables for the server process.
     /// Values may contain `${SECRET_NAME}` references.
-    pub env: Option<HashMap<String, String>>,
-    /// Transport type: `"stdio"` (default), `"http"`, or `"sse"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env: Option<BTreeMap<String, String>>,
+    /// Transport type: `"stdio"` or `"http"`. Inferred from `command` or `url`
+    /// when absent. `"sse"` is accepted for servers that offer nothing newer.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
-    /// URL for HTTP or SSE transport.
+    /// Endpoint of a remote server.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// HTTP headers to send to a remote server.
+    /// Values may contain `${SECRET_NAME}` references.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headers: Option<BTreeMap<String, String>>,
     /// Whether this MCP server is active. Defaults to true when absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+}
+
+/// How to reach an MCP server, borrowed from a valid [`McpConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpEndpoint<'a> {
+    /// A local process speaking over its standard streams.
+    Stdio { command: &'a str },
+    /// A remote streamable HTTP endpoint.
+    Http { url: &'a str },
+    /// A remote endpoint using the deprecated HTTP+SSE transport.
+    Sse { url: &'a str },
+}
+
+impl McpEndpoint<'_> {
+    /// Short description for status output.
+    pub fn describe(&self) -> &str {
+        match self {
+            McpEndpoint::Stdio { command } => command,
+            McpEndpoint::Http { url } | McpEndpoint::Sse { url } => url,
+        }
+    }
+
+    /// The transport's name, as used in `.mcp.json`.
+    pub fn transport(&self) -> &'static str {
+        match self {
+            McpEndpoint::Stdio { .. } => "stdio",
+            McpEndpoint::Http { .. } => "http",
+            McpEndpoint::Sse { .. } => "sse",
+        }
+    }
+}
+
+impl McpConfig {
+    /// Whether the server should be configured.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled != Some(false)
+    }
+
+    /// Work out the server's transport, or explain why the entry is invalid.
+    pub fn endpoint(&self) -> Result<McpEndpoint<'_>, String> {
+        let command = self.command.as_deref().filter(|c| !c.trim().is_empty());
+        let url = self.url.as_deref().filter(|u| !u.trim().is_empty());
+
+        match (self.transport.as_deref(), command, url) {
+            (None | Some("stdio"), Some(command), None) | (Some("stdio"), Some(command), _) => {
+                Ok(McpEndpoint::Stdio { command })
+            }
+            (Some("stdio"), None, _) => Err("transport 'stdio' requires a 'command'".into()),
+            (None | Some("http"), None, Some(url)) | (Some("http"), _, Some(url)) => {
+                Ok(McpEndpoint::Http { url })
+            }
+            (Some("sse"), _, Some(url)) => Ok(McpEndpoint::Sse { url }),
+            (Some(t @ ("http" | "sse")), _, None) => {
+                Err(format!("transport '{t}' requires a 'url' field"))
+            }
+            (Some(other), _, _) => Err(format!(
+                "unknown transport '{other}' -- expected 'stdio' or 'http'"
+            )),
+            (None, Some(_), Some(_)) => {
+                Err("has both 'command' and 'url' -- set transport to 'stdio' or 'http'".into())
+            }
+            (None, None, None) => {
+                Err("needs a non-empty 'command' (local server) or 'url' (remote server)".into())
+            }
+        }
+    }
 }
 
 /// Secret and credential management configuration.
@@ -133,8 +279,9 @@ pub struct PlatformConfig {
 /// Platform-specific overrides that augment the base configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PlatformOverride {
-    /// Additional tools to install on this platform.
-    pub extra_tools: Option<Vec<String>>,
+    /// Additional tools to install on this platform: names of known tools, or
+    /// `{ manager = "...", package = "..." }` tables as in `[tools.cli]`.
+    pub extra_tools: Option<Vec<ExtraTool>>,
 }
 
 /// Configuration for the `[mcp-bridge]` section of `great.toml`.
@@ -214,7 +361,8 @@ impl GreatConfig {
         if let Some(secrets) = &self.secrets {
             if let Some(required) = &secrets.required {
                 for key in required {
-                    if !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
                         messages.push(ConfigMessage::Error(format!(
                             "invalid secret name '{}': must be alphanumeric with underscores",
                             key
@@ -224,33 +372,44 @@ impl GreatConfig {
             }
         }
 
-        // Check: MCP servers must have a non-empty command
+        // Check: explicit packages must be passed to the manager as a name,
+        // never as an option
+        for (tool, spec) in self.explicit_packages() {
+            let version = spec.version.as_deref().unwrap_or("latest");
+            for (field, value) in [("package", spec.package.as_str()), ("version", version)] {
+                if value.trim().is_empty() || value.starts_with('-') {
+                    messages.push(ConfigMessage::Error(format!(
+                        "tool '{tool}': '{value}' is not a valid {field}"
+                    )));
+                }
+            }
+        }
+
+        // Check: MCP servers must describe exactly one way to reach them
         if let Some(mcps) = &self.mcp {
             for (name, mcp) in mcps {
-                if mcp.command.trim().is_empty() {
-                    messages.push(ConfigMessage::Error(format!(
-                        "mcp '{}': 'command' must not be empty",
-                        name
-                    )));
-                }
-                // Check: if transport is specified, it must be "stdio", "http", or "sse"
-                if let Some(transport) = &mcp.transport {
-                    if transport != "stdio" && transport != "http" && transport != "sse" {
+                match mcp.endpoint() {
+                    Err(e) => messages.push(ConfigMessage::Error(format!("mcp '{name}': {e}"))),
+                    Ok(McpEndpoint::Stdio { .. }) if mcp.url.is_some() => {
                         messages.push(ConfigMessage::Warning(format!(
-                            "mcp '{}': unknown transport '{}' -- expected 'stdio', 'http', or 'sse'",
-                            name, transport
+                            "mcp '{name}': 'url' is ignored for transport 'stdio'"
                         )));
                     }
-                }
-                // Check: http and sse transports require a url
-                if matches!(mcp.transport.as_deref(), Some("http") | Some("sse"))
-                    && mcp.url.is_none()
-                {
-                    messages.push(ConfigMessage::Error(format!(
-                        "mcp '{}': transport '{}' requires a 'url' field",
-                        name,
-                        mcp.transport.as_deref().unwrap_or_default()
-                    )));
+                    Ok(endpoint @ (McpEndpoint::Http { .. } | McpEndpoint::Sse { .. })) => {
+                        if mcp.command.is_some() {
+                            messages.push(ConfigMessage::Warning(format!(
+                                "mcp '{name}': 'command' is ignored for transport '{}'",
+                                endpoint.transport()
+                            )));
+                        }
+                        if matches!(endpoint, McpEndpoint::Sse { .. }) {
+                            messages.push(ConfigMessage::Warning(format!(
+                                "mcp '{name}': the 'sse' transport is deprecated -- \
+                                 use 'http' if the server supports it"
+                            )));
+                        }
+                    }
+                    Ok(McpEndpoint::Stdio { .. }) => {}
                 }
             }
         }
@@ -315,41 +474,91 @@ impl GreatConfig {
         messages
     }
 
-    /// Find all `${SECRET_NAME}` references in string values throughout the config.
+    /// Every explicitly specified package, with the tool it was declared for.
+    fn explicit_packages(&self) -> Vec<(&str, &PackageSpec)> {
+        let mut specs = Vec::new();
+        if let Some(cli) = self.tools.as_ref().and_then(|t| t.cli.as_ref()) {
+            for (name, tool) in cli {
+                if let CliTool::Package(spec) = tool {
+                    specs.push((name.as_str(), spec));
+                }
+            }
+        }
+        if let Some(platform) = &self.platform {
+            let overrides = [&platform.macos, &platform.wsl2, &platform.linux];
+            for extra in overrides
+                .into_iter()
+                .flatten()
+                .filter_map(|o| o.extra_tools.as_ref())
+                .flatten()
+            {
+                if let ExtraTool::Package(spec) = extra {
+                    specs.push((spec.package.as_str(), spec));
+                }
+            }
+        }
+        specs
+    }
+
+    /// Names referenced as `${NAME}` that must resolve for the config to work.
     ///
-    /// Scans MCP server environment variables for patterns like `${POSTGRES_URL}`.
-    /// Returns a sorted, deduplicated list of referenced secret names.
+    /// Scans agent API keys and the `env`, `url` and `headers` of enabled MCP
+    /// servers. References with a fallback (`${NAME:-default}`) are not
+    /// included. The result is sorted and deduplicated.
     pub fn find_secret_refs(&self) -> Vec<String> {
-        let mut refs = Vec::new();
-        let re = Regex::new(r"\$\{([A-Z_][A-Z0-9_]*)\}").expect("valid regex");
+        self.collect_refs()
+            .into_iter()
+            .filter(|(_, optional)| !optional)
+            .map(|(name, _)| name)
+            .collect()
+    }
 
-        // Scan agent api_key fields for secret references
-        if let Some(agents) = &self.agents {
-            for agent in agents.values() {
-                if let Some(api_key) = &agent.api_key {
-                    for cap in re.captures_iter(api_key) {
-                        refs.push(cap[1].to_string());
-                    }
-                }
-            }
+    /// Names every secret the project declares: `secrets.required` plus the
+    /// references found by [`Self::find_secret_refs`], sorted.
+    pub fn declared_secrets(&self) -> Vec<String> {
+        let mut names: BTreeSet<String> = self.find_secret_refs().into_iter().collect();
+        if let Some(required) = self.secrets.as_ref().and_then(|s| s.required.as_ref()) {
+            names.extend(required.iter().cloned());
         }
+        names.into_iter().collect()
+    }
 
-        // Scan MCP env values for secret references
-        if let Some(mcps) = &self.mcp {
-            for mcp in mcps.values() {
-                if let Some(env) = &mcp.env {
-                    for value in env.values() {
-                        for cap in re.captures_iter(value) {
-                            refs.push(cap[1].to_string());
-                        }
-                    }
-                }
-            }
-        }
+    /// Names that are only ever referenced with a fallback value.
+    pub fn optional_secrets(&self) -> Vec<String> {
+        let declared = self.declared_secrets();
+        self.collect_refs()
+            .into_iter()
+            .map(|(name, _)| name)
+            .filter(|name| !declared.contains(name))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
 
-        refs.sort();
-        refs.dedup();
-        refs
+    /// All references as `(name, has_fallback)` pairs.
+    fn collect_refs(&self) -> BTreeSet<(String, bool)> {
+        let api_keys = self
+            .agents
+            .iter()
+            .flat_map(|agents| agents.values())
+            .filter_map(|agent| agent.api_key.as_deref());
+
+        let mcp_values = self
+            .mcp
+            .iter()
+            .flat_map(|mcps| mcps.values())
+            .filter(|mcp| mcp.is_enabled())
+            .flat_map(|mcp| {
+                let env = mcp.env.iter().flat_map(|m| m.values());
+                let headers = mcp.headers.iter().flat_map(|m| m.values());
+                env.chain(headers).chain(mcp.url.iter()).map(String::as_str)
+            });
+
+        api_keys
+            .chain(mcp_values)
+            .flat_map(refs::find)
+            .map(|r| (r.name, r.default.is_some()))
+            .collect()
     }
 }
 
@@ -402,7 +611,7 @@ extra_tools = ["coreutils"]
         let tools = config.tools.unwrap();
         assert_eq!(tools.runtimes.get("node").unwrap(), "22");
         assert_eq!(tools.runtimes.get("python").unwrap(), "3.12");
-        assert_eq!(tools.cli.unwrap().get("ripgrep").unwrap(), "latest");
+        assert_eq!(tools.cli.unwrap()["ripgrep"].version(), "latest");
         assert!(config.agents.unwrap().contains_key("claude"));
         assert!(config.mcp.unwrap().contains_key("filesystem"));
     }
@@ -509,8 +718,8 @@ fd-find = "latest"
         let tools = config.tools.unwrap();
         assert!(tools.runtimes.is_empty());
         let cli = tools.cli.unwrap();
-        assert_eq!(cli.get("ripgrep").unwrap(), "latest");
-        assert_eq!(cli.get("fd-find").unwrap(), "latest");
+        assert_eq!(cli["ripgrep"].version(), "latest");
+        assert_eq!(cli["fd-find"].version(), "latest");
     }
 
     #[test]
@@ -544,12 +753,15 @@ extra_tools = ["build-essential"]
         let platform = config.platform.unwrap();
         assert_eq!(
             platform.macos.unwrap().extra_tools.unwrap(),
-            vec!["coreutils", "gnu-sed"]
+            ["coreutils", "gnu-sed"].map(|n| ExtraTool::Name(n.into()))
         );
-        assert_eq!(platform.wsl2.unwrap().extra_tools.unwrap(), vec!["wslu"]);
+        assert_eq!(
+            platform.wsl2.unwrap().extra_tools.unwrap(),
+            [ExtraTool::Name("wslu".into())]
+        );
         assert_eq!(
             platform.linux.unwrap().extra_tools.unwrap(),
-            vec!["build-essential"]
+            [ExtraTool::Name("build-essential".into())]
         );
     }
 
@@ -715,13 +927,13 @@ transport = "grpc"
 "#;
         let config: GreatConfig = toml::from_str(toml_str).unwrap();
         let messages = config.validate();
-        let has_warning = messages.iter().any(|m| match m {
-            ConfigMessage::Warning(w) => w.contains("grpc"),
+        let has_error = messages.iter().any(|m| match m {
+            ConfigMessage::Error(e) => e.contains("grpc"),
             _ => false,
         });
         assert!(
-            has_warning,
-            "expected warning for unknown transport: {:?}",
+            has_error,
+            "expected error for unknown transport: {:?}",
             messages
         );
     }
@@ -879,5 +1091,75 @@ env = { CONN = "postgres://${DB_USER}:${DB_PASS}@localhost" }
         let config: GreatConfig = toml::from_str(toml_str).unwrap();
         let refs = config.find_secret_refs();
         assert_eq!(refs, vec!["DB_PASS", "DB_USER"]);
+    }
+
+    fn server(toml_str: &str) -> McpConfig {
+        toml::from_str(toml_str).unwrap()
+    }
+
+    #[test]
+    fn test_mcp_transport_is_inferred() {
+        assert_eq!(
+            server("url = \"https://x\"").endpoint(),
+            Ok(McpEndpoint::Http { url: "https://x" })
+        );
+        assert_eq!(
+            server("command = \"srv\"").endpoint(),
+            Ok(McpEndpoint::Stdio { command: "srv" })
+        );
+        assert!(server("command = \"srv\"\nurl = \"https://x\"")
+            .endpoint()
+            .unwrap_err()
+            .contains("both"));
+        assert!(server("").endpoint().is_err());
+    }
+
+    #[test]
+    fn test_validate_sse_is_a_deprecated_transport() {
+        let config: GreatConfig =
+            toml::from_str("[mcp.old]\ntransport = \"sse\"\nurl = \"https://x/sse\"").unwrap();
+        let messages = config.validate();
+        assert!(
+            matches!(&messages[..], [ConfigMessage::Warning(w)] if w.contains("deprecated")),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_packages_that_look_like_options() {
+        let config: GreatConfig = toml::from_str(
+            "[tools.cli]\nx = { manager = \"npm\", package = \"--unsafe\" }\n\
+             [platform.linux]\nextra_tools = [{ manager = \"apt\", package = \"y\", version = \"-q\" }]",
+        )
+        .unwrap();
+        let errors = config
+            .validate()
+            .into_iter()
+            .filter(|m| matches!(m, ConfigMessage::Error(_)))
+            .count();
+        assert_eq!(errors, 2);
+    }
+
+    #[test]
+    fn test_secret_refs_cover_headers_and_skip_disabled_servers() {
+        let config: GreatConfig = toml::from_str(
+            r#"
+[mcp.remote]
+url = "https://${HOST:-example.com}/mcp"
+headers = { Authorization = "Bearer ${TOKEN}" }
+
+[mcp.off]
+command = "x"
+enabled = false
+env = { K = "${UNUSED}" }
+
+[secrets]
+required = ["REQUIRED"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.find_secret_refs(), ["TOKEN"]);
+        assert_eq!(config.declared_secrets(), ["REQUIRED", "TOKEN"]);
+        assert_eq!(config.optional_secrets(), ["HOST"]);
     }
 }

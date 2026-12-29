@@ -113,7 +113,7 @@ fn find(name: &str, updates: Option<&Path>, user: Option<&Path>) -> Option<Strin
 }
 
 /// The text of the named template.
-fn content(name: &str) -> Option<String> {
+pub fn content(name: &str) -> Option<String> {
     find(
         name,
         updates_dir().as_deref(),
@@ -122,7 +122,7 @@ fn content(name: &str) -> Option<String> {
 }
 
 /// Names of all available templates.
-fn names() -> Vec<String> {
+pub fn names() -> Vec<String> {
     let mut names: Vec<String> = builtin_templates()
         .iter()
         .map(|t| t.name.to_string())
@@ -390,6 +390,9 @@ async fn download_template(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::schema::ExtraTool;
+    use crate::platform::package_manager::Manager;
+    use crate::platform::tools::{self, Available};
 
     fn merge_configs(existing: &str, template: &str) -> GreatConfig {
         toml::from_str(&merge(existing, template).unwrap().0).unwrap()
@@ -440,8 +443,8 @@ mod tests {
             "[tools.cli]\nripgrep = \"latest\"\nfd = \"latest\"",
         );
         let cli = result.tools.unwrap().cli.unwrap();
-        assert_eq!(cli["ripgrep"], "14");
-        assert_eq!(cli["fd"], "latest");
+        assert_eq!(cli["ripgrep"].version(), "14");
+        assert_eq!(cli["fd"].version(), "latest");
     }
 
     #[test]
@@ -486,8 +489,8 @@ mod tests {
             "[mcp.fs]\ncommand = \"template-cmd\"\n[mcp.db]\ncommand = \"db-cmd\"",
         );
         let mcp = result.mcp.unwrap();
-        assert_eq!(mcp["fs"].command, "existing-cmd");
-        assert_eq!(mcp["db"].command, "db-cmd");
+        assert_eq!(mcp["fs"].command.as_deref(), Some("existing-cmd"));
+        assert_eq!(mcp["db"].command.as_deref(), Some("db-cmd"));
     }
 
     #[test]
@@ -509,7 +512,7 @@ mod tests {
         );
         assert_eq!(
             result.platform.unwrap().macos.unwrap().extra_tools.unwrap(),
-            ["coreutils"]
+            [ExtraTool::Name("coreutils".into())]
         );
     }
 
@@ -611,5 +614,52 @@ mod tests {
             .block_on(download_templates(&format!("{base}/missing"), &updates))
             .unwrap_err();
         assert!(err.to_string().contains("could not list"), "{err}");
+    }
+
+    #[test]
+    fn builtin_templates_are_valid_and_can_be_provisioned() {
+        // Typical machines: a Mac, and Ubuntu before anything is installed.
+        // Node.js, declared by the templates that need npm, provides it.
+        let mac = Available {
+            brew: true,
+            brew_installable: true,
+            npm: true,
+            apt: false,
+            cargo: false,
+            macos: true,
+        };
+        let ubuntu = Available {
+            brew: false,
+            apt: true,
+            macos: false,
+            ..mac
+        };
+        for template in builtin_templates() {
+            let config: GreatConfig = toml::from_str(template.content).unwrap();
+            assert!(
+                config.validate().is_empty(),
+                "{}: {:?}",
+                template.name,
+                config.validate()
+            );
+            let tools = config.tools.unwrap();
+            for (name, tool) in tools.cli.iter().flatten() {
+                for machine in [mac, ubuntu] {
+                    let package = tools::resolve(name, tool, machine)
+                        .unwrap_or_else(|e| panic!("{}: {e}", template.name));
+                    if package.manager == Manager::Npm {
+                        assert!(tools.runtimes.contains_key("node"), "{}", template.name);
+                    }
+                }
+            }
+            for extra in config
+                .platform
+                .iter()
+                .filter_map(|p| p.macos.as_ref()?.extra_tools.as_ref())
+                .flatten()
+            {
+                assert!(tools::resolve_extra(extra, mac).is_ok());
+            }
+        }
     }
 }

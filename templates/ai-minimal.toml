@@ -6,7 +6,7 @@ gh = "latest"
 
 [agents.claude]
 provider = "anthropic"
-model = "claude-sonnet-5"
+model = "sonnet"
 
 [secrets]
 provider = "env"

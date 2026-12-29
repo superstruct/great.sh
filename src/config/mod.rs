@@ -1,9 +1,10 @@
 pub mod file;
+pub mod refs;
 pub mod schema;
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 // Re-exported for downstream consumption by CLI subcommands.
 pub use schema::{ConfigMessage, GreatConfig};
@@ -18,8 +19,10 @@ pub fn load(path: Option<&str>) -> Result<GreatConfig> {
         None => discover_config()?,
     };
 
-    let contents = std::fs::read_to_string(&config_path)?;
-    let config: GreatConfig = toml::from_str(&contents)?;
+    let contents = std::fs::read_to_string(&config_path)
+        .with_context(|| format!("failed to read {}", config_path.display()))?;
+    let config: GreatConfig = toml::from_str(&contents)
+        .with_context(|| format!("failed to parse {}", config_path.display()))?;
 
     // Run validation and report issues
     let messages = config.validate();

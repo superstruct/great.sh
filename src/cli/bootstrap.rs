@@ -1,408 +1,235 @@
+//! Installing the system-level pieces other steps rely on.
+
 use std::process::Command;
 
-use crate::cli::output;
-use crate::platform::{command_exists, LinuxDistro, Platform, PlatformInfo};
+use anyhow::{bail, Context, Result};
 
-/// Returns true if the platform is an apt-based distro (Ubuntu or Debian on Linux or WSL).
-pub fn is_apt_distro(platform: &Platform) -> bool {
-    match platform {
-        Platform::Linux { distro, .. } | Platform::Wsl { distro, .. } => {
-            matches!(distro, LinuxDistro::Ubuntu | LinuxDistro::Debian)
-        }
-        _ => false,
-    }
-}
+use crate::cli::{output, tuning, util};
+use crate::platform::package_manager::{dpkg_installed, run, Installer};
+use crate::platform::{command_exists, search_path, Platform, PlatformInfo, Privileges};
 
 /// Returns true if the platform is Linux or WSL (i.e. can use Linux system commands).
 pub fn is_linux_like(platform: &Platform) -> bool {
     matches!(platform, Platform::Linux { .. } | Platform::Wsl { .. })
 }
 
-/// Returns true if the distro is Ubuntu specifically (not Debian).
-fn is_ubuntu(platform: &Platform) -> bool {
-    match platform {
-        Platform::Linux { distro, .. } | Platform::Wsl { distro, .. } => {
-            matches!(distro, LinuxDistro::Ubuntu)
+// ── Prerequisites ───────────────────────────────────────────────────────
+
+/// A basic command that installers need.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prerequisite {
+    Curl,
+    Git,
+    BuildTools,
+    Unzip,
+}
+
+impl Prerequisite {
+    pub fn name(self) -> &'static str {
+        match self {
+            Prerequisite::Curl => "curl",
+            Prerequisite::Git => "git",
+            Prerequisite::BuildTools => "build tools",
+            Prerequisite::Unzip => "unzip",
         }
-        _ => false,
-    }
-}
-
-// ── Individual prerequisite functions ───────────────────────────────────
-
-/// Ensure curl is installed.
-pub fn ensure_curl(dry_run: bool, platform: &Platform) {
-    if command_exists("curl") {
-        output::success("  curl — already installed");
-        return;
     }
 
-    if dry_run {
-        output::info("  curl — would install");
-        return;
+    fn apt_packages(self) -> &'static [&'static str] {
+        match self {
+            Prerequisite::Curl => &["ca-certificates", "curl"],
+            Prerequisite::Git => &["git"],
+            // procps and file are part of Homebrew's documented requirements.
+            Prerequisite::BuildTools => &["build-essential", "procps", "file"],
+            Prerequisite::Unzip => &["unzip"],
+        }
     }
 
-    if is_apt_distro(platform) {
-        run_sudo_apt_install(&["curl"], "curl");
-    } else if matches!(platform, Platform::MacOS { .. }) {
-        // curl ships with macOS, but if somehow missing:
-        output::info("  curl — should be available on macOS. Install Xcode CLI tools: xcode-select --install");
-    } else {
-        output::warning("  curl — not found; install manually for your platform");
-    }
-}
-
-/// Ensure git is installed.
-pub fn ensure_git(dry_run: bool, platform: &Platform) {
-    if command_exists("git") {
-        output::success("  git — already installed");
-        return;
-    }
-
-    if dry_run {
-        output::info("  git — would install");
-        return;
-    }
-
-    if is_ubuntu(platform) {
-        // Ubuntu: add the git-core PPA for latest version
-        let steps: &[(&str, &[&str])] = &[
-            (
-                "sudo",
-                &["apt-get", "install", "-y", "software-properties-common"],
-            ),
-            ("sudo", &["add-apt-repository", "-y", "ppa:git-core/ppa"]),
-            ("sudo", &["apt-get", "update"]),
-            ("sudo", &["apt-get", "install", "-y", "git"]),
-        ];
-        for (cmd, args) in steps {
-            let status = Command::new(cmd).args(*args).status();
-            if !matches!(status, Ok(s) if s.success()) {
-                output::error(&format!("  git — failed at: {} {}", cmd, args.join(" ")));
-                return;
+    /// Whether it is present. Where there is no way to tell, it is assumed to be.
+    pub fn is_installed(self, platform: &Platform) -> bool {
+        match self {
+            Prerequisite::Curl => command_exists("curl"),
+            Prerequisite::Git => command_exists("git"),
+            Prerequisite::Unzip => command_exists("unzip"),
+            Prerequisite::BuildTools if matches!(platform, Platform::MacOS { .. }) => {
+                Command::new("xcode-select")
+                    .arg("-p")
+                    .output()
+                    .is_ok_and(|o| o.status.success())
             }
+            Prerequisite::BuildTools if platform.is_apt_distro() => {
+                dpkg_installed("build-essential")
+            }
+            Prerequisite::BuildTools => true,
         }
-        output::success("  git — installed via PPA (Ubuntu)");
-    } else if is_apt_distro(platform) {
-        // Debian: plain apt install
-        run_sudo_apt_install(&["git"], "git");
-    } else if matches!(platform, Platform::MacOS { .. }) {
-        run_xcode_select_install("git");
-    } else {
-        output::warning("  git — not found; install manually for your platform");
+    }
+
+    pub fn install(self, platform: &Platform, installer: &Installer) -> Result<()> {
+        if platform.is_apt_distro() {
+            return installer.apt_install(self.apt_packages());
+        }
+        if matches!(platform, Platform::MacOS { .. }) {
+            let mut cmd = Command::new("xcode-select");
+            cmd.arg("--install");
+            run(cmd, "xcode-select --install")?;
+            output::info("  Follow the system dialog to complete installation");
+            return Ok(());
+        }
+        bail!(
+            "{} is missing -- install it with your system's package manager",
+            self.name()
+        )
     }
 }
 
-/// Ensure build-essential (or Xcode CLI tools on macOS) is installed.
-pub fn ensure_build_essential(dry_run: bool, platform: &Platform) {
-    if matches!(platform, Platform::MacOS { .. }) {
-        // Check if Xcode CLI tools are installed
-        let has_xcode = Command::new("xcode-select")
-            .arg("-p")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+// ── Homebrew ────────────────────────────────────────────────────────────
 
-        if has_xcode {
-            output::success("  build tools (Xcode CLI) — already installed");
-            return;
-        }
+const HOMEBREW_INSTALLER: &str =
+    "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh";
 
-        if dry_run {
-            output::info("  build tools (Xcode CLI) — would install");
-            return;
-        }
-
-        run_xcode_select_install("build tools (Xcode CLI)");
-    } else if is_apt_distro(platform) {
-        // Check if build-essential is already available via dpkg
-        let has_be = Command::new("dpkg")
-            .args(["-s", "build-essential"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-
-        if has_be {
-            output::success("  build-essential — already installed");
-            return;
-        }
-
-        if dry_run {
-            output::info("  build-essential — would install");
-            return;
-        }
-
-        run_sudo_apt_install(&["build-essential", "procps", "file"], "build-essential");
-    } else {
-        // Other Linux distros — just note it
-        if dry_run {
-            output::info("  build tools — check manually for your distro");
-        }
+/// Install Homebrew and make `brew` available to the rest of this run.
+pub fn install_homebrew() -> Result<()> {
+    // The script is fetched first, so that a failed download is an error
+    // rather than an empty script that succeeds.
+    let script =
+        format!("script=\"$(curl -fsSL {HOMEBREW_INSTALLER})\" && exec /bin/bash -c \"$script\"");
+    let mut cmd = Command::new("bash");
+    cmd.args(["-c", &script]).env("NONINTERACTIVE", "1");
+    run(cmd, "the Homebrew installer").context("install it manually: https://brew.sh")?;
+    if !search_path::add_homebrew() {
+        bail!("Homebrew was installed, but brew was not found in its usual locations");
     }
-}
-
-/// Ensure unzip is installed.
-pub fn ensure_unzip(dry_run: bool, platform: &Platform) {
-    if command_exists("unzip") {
-        output::success("  unzip — already installed");
-        return;
-    }
-
-    if dry_run {
-        output::info("  unzip — would install");
-        return;
-    }
-
-    if is_apt_distro(platform) {
-        run_sudo_apt_install(&["unzip"], "unzip");
-    } else if matches!(platform, Platform::MacOS { .. }) {
-        let status = Command::new("brew").args(["install", "unzip"]).status();
-        match status {
-            Ok(s) if s.success() => output::success("  unzip — installed via Homebrew"),
-            _ => output::error("  unzip — failed to install. Run: brew install unzip"),
-        }
-    } else {
-        output::warning("  unzip — not found; install manually for your platform");
-    }
-}
-
-/// Install all system prerequisites under a single header.
-pub fn ensure_prerequisites(dry_run: bool, info: &PlatformInfo) {
-    output::header("System Prerequisites");
-
-    ensure_curl(dry_run, &info.platform);
-    ensure_git(dry_run, &info.platform);
-    ensure_build_essential(dry_run, &info.platform);
-    ensure_unzip(dry_run, &info.platform);
-
-    println!();
+    output::info("  To use brew in new shells, follow the \"Next steps\" printed above.");
+    Ok(())
 }
 
 // ── Docker ──────────────────────────────────────────────────────────────
 
-/// Ensure Docker is installed and the daemon is running.
-pub fn ensure_docker(dry_run: bool, info: &PlatformInfo) {
-    output::header("Docker");
-
-    if command_exists("docker") {
-        // Check if the daemon is running
-        let daemon_ok = Command::new("docker")
-            .arg("info")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-
-        if daemon_ok {
-            output::success("  Docker — installed and daemon running");
-        } else {
-            output::warning("  Docker — installed but daemon is not running");
-            output::info(
-                "  Start it with: sudo systemctl start docker (Linux) or launch Docker Desktop",
-            );
-        }
-        println!();
-        return;
-    }
-
-    if dry_run {
-        output::info("  Docker — would install");
-        println!();
-        return;
-    }
-
-    match &info.platform {
-        Platform::Linux { distro, .. } => {
-            if matches!(distro, LinuxDistro::Ubuntu | LinuxDistro::Debian) {
-                install_docker_apt(distro);
-            } else {
-                output::info("  Docker — install via your distro's package manager or https://docs.docker.com/engine/install/");
-            }
-        }
-        Platform::MacOS { .. } => {
-            output::info("  Docker — not installed. Options:");
-            output::info("    Docker Desktop: https://www.docker.com/products/docker-desktop/");
-            output::info("    OrbStack (lighter): https://orbstack.dev/");
-        }
-        Platform::Wsl { .. } => {
-            output::info("  Docker — not installed. Recommended:");
-            output::info("    Docker Desktop for Windows with WSL2 backend: https://docs.docker.com/desktop/wsl/");
-        }
-        _ => {
-            output::info("  Docker — not installed. Visit https://docs.docker.com/get-docker/");
-        }
-    }
-
-    println!();
+/// Whether Docker Engine can be installed from Docker's apt repository.
+/// Under WSL, Docker Desktop for Windows is the supported option.
+pub fn can_install_docker(platform: &Platform) -> bool {
+    platform.is_apt_distro() && !matches!(platform, Platform::Wsl { .. })
 }
 
-/// Install Docker CE on an apt-based distro (Ubuntu or Debian) using the official repo.
-fn install_docker_apt(distro: &LinuxDistro) {
-    let distro_name = match distro {
-        LinuxDistro::Ubuntu => "ubuntu",
-        LinuxDistro::Debian => "debian",
-        _ => {
-            output::error("  Docker auto-install only supports Ubuntu and Debian");
-            return;
-        }
+/// The value of a key in `/etc/os-release`.
+fn os_release(contents: &str, key: &str) -> Option<String> {
+    contents.lines().find_map(|line| {
+        let value = line.strip_prefix(key)?.strip_prefix('=')?;
+        Some(value.trim().trim_matches('"').to_string()).filter(|v| !v.is_empty())
+    })
+}
+
+/// Install Docker Engine from Docker's apt repository (Ubuntu and Debian).
+pub fn install_docker(installer: &Installer, privileges: Privileges) -> Result<()> {
+    const KEYRINGS: &str = "/etc/apt/keyrings";
+    const KEY: &str = "/etc/apt/keyrings/docker.asc";
+
+    let release =
+        std::fs::read_to_string("/etc/os-release").context("failed to read /etc/os-release")?;
+    let distro = os_release(&release, "ID").context("no ID in /etc/os-release")?;
+    let codename = os_release(&release, "UBUNTU_CODENAME")
+        .or_else(|| os_release(&release, "VERSION_CODENAME"))
+        .context("no release codename in /etc/os-release")?;
+    if !matches!(distro.as_str(), "ubuntu" | "debian") {
+        bail!("Docker's repository does not cover '{distro}'");
+    }
+    let repository = format!("https://download.docker.com/linux/{distro}");
+
+    installer.apt_install(&["ca-certificates", "curl"])?;
+
+    let key = Command::new("curl")
+        .args(["-fsSL", &format!("{repository}/gpg")])
+        .output()
+        .context("failed to run curl")?;
+    if !key.status.success() {
+        bail!("could not download Docker's signing key ({})", key.status);
+    }
+    let architecture = Command::new("dpkg")
+        .arg("--print-architecture")
+        .output()
+        .context("failed to run dpkg")?;
+    let architecture = String::from_utf8_lossy(&architecture.stdout);
+
+    let mut mkdir = privileges.command("install");
+    mkdir.args(["-m", "0755", "-d", KEYRINGS]);
+    run(mkdir, "install -d /etc/apt/keyrings")?;
+    tuning::write_as_root(privileges, KEY, &String::from_utf8_lossy(&key.stdout))?;
+    let mut chmod = privileges.command("chmod");
+    chmod.args(["a+r", KEY]);
+    run(chmod, "chmod")?;
+    tuning::write_as_root(
+        privileges,
+        "/etc/apt/sources.list.d/docker.list",
+        &format!(
+            "deb [arch={} signed-by={KEY}] {repository} {codename} stable\n",
+            architecture.trim()
+        ),
+    )?;
+
+    installer.apt_get(&["update"])?;
+    installer.apt_install(&[
+        "docker-ce",
+        "docker-ce-cli",
+        "containerd.io",
+        "docker-buildx-plugin",
+        "docker-compose-plugin",
+    ])
+}
+
+/// Offer to let the user run `docker` without sudo.
+///
+/// Membership of the `docker` group is equivalent to root access, so this is
+/// its own question, defaulting to no. Without someone to ask, the command is
+/// only shown; `--yes` does not count as consent.
+pub fn offer_docker_group(privileges: Privileges, can_ask: bool) -> Result<()> {
+    if privileges.is_root {
+        return Ok(());
+    }
+    let Some(user) = std::env::var("USER").ok().filter(|u| !u.is_empty()) else {
+        return Ok(());
     };
-
-    output::info("  Installing Docker CE via official apt repository...");
-
-    // Install prerequisites for the Docker repo
-    let prereqs = Command::new("sudo")
-        .args([
-            "apt-get",
-            "install",
-            "-y",
-            "ca-certificates",
-            "curl",
-            "gnupg",
-        ])
-        .status();
-    if !matches!(prereqs, Ok(s) if s.success()) {
-        output::error("  Docker — failed to install repo prerequisites");
-        return;
-    }
-
-    // Add Docker's official GPG key
-    let keyring_dir = "/etc/apt/keyrings";
-    let _ = Command::new("sudo")
-        .args(["install", "-m", "0755", "-d", keyring_dir])
-        .status();
-
-    let gpg_url = format!("https://download.docker.com/linux/{}/gpg", distro_name);
-    let gpg_status = Command::new("bash")
-        .args([
-            "-c",
-            &format!(
-                "curl -fsSL {} | sudo gpg --dearmor -o {}/docker.gpg && sudo chmod a+r {}/docker.gpg",
-                gpg_url, keyring_dir, keyring_dir
-            ),
-        ])
-        .status();
-    if !matches!(gpg_status, Ok(s) if s.success()) {
-        output::error("  Docker — failed to add GPG key");
-        return;
-    }
-
-    // Add the Docker apt repository
-    let repo_cmd = format!(
-        r#"echo "deb [arch=$(dpkg --print-architecture) signed-by={keyring}/docker.gpg] https://download.docker.com/linux/{distro} $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null"#,
-        keyring = keyring_dir,
-        distro = distro_name,
-    );
-    let repo_status = Command::new("bash").args(["-c", &repo_cmd]).status();
-    if !matches!(repo_status, Ok(s) if s.success()) {
-        output::error("  Docker — failed to add apt repository");
-        return;
-    }
-
-    // Install Docker packages
-    let update = Command::new("sudo").args(["apt-get", "update"]).status();
-    if !matches!(update, Ok(s) if s.success()) {
-        output::error("  Docker — apt-get update failed");
-        return;
-    }
-
-    let install = Command::new("sudo")
-        .args([
-            "apt-get",
-            "install",
-            "-y",
-            "docker-ce",
-            "docker-ce-cli",
-            "containerd.io",
-            "docker-buildx-plugin",
-            "docker-compose-plugin",
-        ])
-        .status();
-    if !matches!(install, Ok(s) if s.success()) {
-        output::error("  Docker — package install failed");
-        return;
-    }
-
-    // Add current user to the docker group
-    if let Ok(user) = std::env::var("USER") {
-        let _ = Command::new("sudo")
-            .args(["usermod", "-aG", "docker", &user])
-            .status();
+    if can_ask
+        && util::confirm(&format!(
+            "Add {user} to the docker group? It allows docker without sudo, \
+             but gives every program you run root access to this machine"
+        ))?
+    {
+        let mut cmd = privileges.command("usermod");
+        cmd.args(["-aG", "docker", &user]);
+        run(cmd, "usermod")?;
+        output::info("  Log out and back in for the group to take effect.");
+    } else {
         output::info(&format!(
-            "  Added {} to the docker group (log out and back in to take effect)",
-            user
+            "  Docker needs sudo. To change that, giving your account root-equivalent \
+             access: sudo usermod -aG docker {user}"
         ));
     }
-
-    output::success("  Docker CE — installed");
+    Ok(())
 }
 
 // ── Claude Code ─────────────────────────────────────────────────────────
 
-/// Ensure Claude Code is installed.
-pub fn ensure_claude_code(dry_run: bool) {
-    if command_exists("claude") {
-        output::success("  Claude Code — already installed");
-        return;
+/// Install Claude Code with its official installer.
+pub fn install_claude_code() -> Result<()> {
+    let mut cmd = Command::new("bash");
+    cmd.args([
+        "-c",
+        "set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash",
+    ]);
+    run(cmd, "the Claude Code installer")?;
+    search_path::add_local_bin();
+    if !command_exists("claude") {
+        bail!("the installer finished, but 'claude' is not on PATH");
     }
-
-    if dry_run {
-        output::info("  Claude Code — would install");
-        return;
-    }
-
-    output::info("  Installing Claude Code...");
-    let status = Command::new("bash")
-        .args(["-c", "curl -fsSL https://claude.ai/install.sh | bash"])
-        .status();
-    match status {
-        Ok(s) if s.success() => output::success("  Claude Code — installed"),
-        _ => {
-            output::error("  Claude Code — install failed");
-            output::info("  Install manually: curl -fsSL https://claude.ai/install.sh | bash");
-        }
-    }
+    Ok(())
 }
 
-// ── Helpers ─────────────────────────────────────────────────────────────
-
-/// Run `sudo apt-get install -y <packages>` and report success/failure.
-fn run_sudo_apt_install(packages: &[&str], display_name: &str) {
-    let mut args = vec!["apt-get", "install", "-y"];
-    args.extend_from_slice(packages);
-    let status = Command::new("sudo").args(&args).status();
-    match status {
-        Ok(s) if s.success() => output::success(&format!("  {} — installed via apt", display_name)),
-        _ => output::error(&format!(
-            "  {} — failed to install. Run: sudo apt-get install -y {}",
-            display_name,
-            packages.join(" ")
-        )),
+/// Install Docker for `great doctor --fix`.
+pub fn install_docker_for_doctor(info: &PlatformInfo, privileges: Privileges) -> Result<()> {
+    if !can_install_docker(&info.platform) {
+        bail!("see https://docs.docker.com/get-docker/");
     }
-}
-
-/// Run `xcode-select --install` for macOS and report.
-fn run_xcode_select_install(display_name: &str) {
-    let status = Command::new("xcode-select").arg("--install").status();
-    match status {
-        Ok(s) if s.success() => {
-            output::success(&format!(
-                "  {} — Xcode CLI tools install triggered",
-                display_name
-            ));
-            output::info("  Follow the system dialog to complete installation");
-        }
-        _ => {
-            output::error(&format!(
-                "  {} — failed. Run manually: xcode-select --install",
-                display_name
-            ));
-        }
-    }
+    install_docker(&Installer::new(privileges), privileges)?;
+    offer_docker_group(privileges, util::can_prompt(privileges.non_interactive))
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────
@@ -410,7 +237,7 @@ fn run_xcode_select_install(display_name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::Architecture;
+    use crate::platform::{Architecture, LinuxDistro};
 
     #[test]
     fn is_apt_distro_ubuntu_linux() {
@@ -419,7 +246,7 @@ mod tests {
             version: Some("24.04".into()),
             arch: Architecture::X86_64,
         };
-        assert!(is_apt_distro(&p));
+        assert!(p.is_apt_distro());
     }
 
     #[test]
@@ -429,7 +256,7 @@ mod tests {
             version: Some("12".into()),
             arch: Architecture::X86_64,
         };
-        assert!(is_apt_distro(&p));
+        assert!(p.is_apt_distro());
     }
 
     #[test]
@@ -439,7 +266,7 @@ mod tests {
             version: Some("39".into()),
             arch: Architecture::X86_64,
         };
-        assert!(!is_apt_distro(&p));
+        assert!(!p.is_apt_distro());
     }
 
     #[test]
@@ -448,7 +275,7 @@ mod tests {
             version: Some("15.0".into()),
             arch: Architecture::Aarch64,
         };
-        assert!(!is_apt_distro(&p));
+        assert!(!p.is_apt_distro());
     }
 
     #[test]
@@ -486,5 +313,17 @@ mod tests {
             arch: Architecture::X86_64,
         };
         assert!(!is_linux_like(&p));
+    }
+
+    #[test]
+    fn os_release_values_are_unquoted() {
+        let text = "NAME=\"Ubuntu\"\nID=ubuntu\nVERSION_CODENAME=\"noble\"\nUBUNTU_CODENAME=\n";
+        assert_eq!(os_release(text, "ID").as_deref(), Some("ubuntu"));
+        assert_eq!(
+            os_release(text, "VERSION_CODENAME").as_deref(),
+            Some("noble")
+        );
+        assert_eq!(os_release(text, "UBUNTU_CODENAME"), None);
+        assert_eq!(os_release(text, "VERSION"), None);
     }
 }

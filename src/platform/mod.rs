@@ -1,10 +1,14 @@
 pub mod detection;
 pub mod package_manager;
+pub mod privilege;
 pub mod runtime;
+pub mod search_path;
+pub mod tools;
 
 pub use detection::{
     command_exists, detect_platform_info, Architecture, LinuxDistro, Platform, PlatformInfo,
 };
+pub use privilege::Privileges;
 
 impl std::fmt::Display for Platform {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -19,6 +23,16 @@ impl std::fmt::Display for Platform {
 }
 
 impl Platform {
+    /// Whether this is Ubuntu or Debian, natively or under WSL.
+    pub fn is_apt_distro(&self) -> bool {
+        match self {
+            Platform::Linux { distro, .. } | Platform::Wsl { distro, .. } => {
+                matches!(distro, LinuxDistro::Ubuntu | LinuxDistro::Debian)
+            }
+            _ => false,
+        }
+    }
+
     /// Human-readable detailed description, e.g. "macOS 15.3.1 (aarch64)".
     pub fn display_detailed(&self) -> String {
         match self {
