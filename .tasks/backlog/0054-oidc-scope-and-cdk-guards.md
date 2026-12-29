@@ -8,6 +8,10 @@
 | Status | backlog |
 | Estimated Complexity | S (code) + infra deploy |
 
+> **Code done, not deployed.** The stack now trusts only `refs/heads/release` (both
+> roles) and `refs/tags/v*` (site role only). It takes effect with the next CDK
+> deploy. Close this once a workflow on another branch has been refused.
+
 ## Problem
 
 The GitHub OIDC trust conditions for the site-deploy and CDK roles use

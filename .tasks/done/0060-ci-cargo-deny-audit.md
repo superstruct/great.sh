@@ -5,7 +5,7 @@
 | Priority | P2 |
 | Type | chore |
 | Module | `.github/workflows/`, `deny.toml` |
-| Status | backlog |
+| Status | done |
 | Estimated Complexity | S |
 
 ## Problem
@@ -26,3 +26,7 @@ DB. Document the triage process for advisories that need temporary waivers.
 - `deny.toml` committed with an allowlist reflecting current dependencies
 - Waiver entries require a comment with rationale and revisit date
 - Contributor docs mention the gate and triage process
+
+## Outcome (2026-12-30)
+
+CI runs `cargo deny` with a committed `deny.toml`, and `pnpm audit` for the site. `cargo audit` was left out because it reads the same advisory database. There are no waivers.

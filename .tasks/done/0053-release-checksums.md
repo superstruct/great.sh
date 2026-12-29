@@ -5,7 +5,7 @@
 | Priority | P2 |
 | Type | security |
 | Module | `.github/workflows/release.yml`, `install.sh`, `site/public/install.sh` |
-| Status | backlog |
+| Status | done |
 | Estimated Complexity | M |
 
 ## Problem
@@ -30,3 +30,7 @@ errors via `curl -f`.)
 - Tampered binary fails installation with a clear error
 - Fresh release installs cleanly on macOS and Linux
 - Both install.sh copies stay identical
+
+## Outcome (2026-12-30)
+
+Releases publish `SHA256SUMS`, and `install.sh` and `great update` refuse a download that does not match it. Checksums next to the binaries only detect corruption, so releases also carry a build attestation. CI checks that both installer copies are identical and tests the installer on dash and bash.
