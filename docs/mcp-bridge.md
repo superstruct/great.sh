@@ -248,10 +248,10 @@ Other changes that scripts may notice:
 - **Credentials.** The bridge never stores, reads or logs API keys. Each CLI uses
   its own login or environment. To manage keys, use `great vault` and
   `great apply`.
-- **Prompts** go to backends through stdin, or for Grok through a temporary file
-  that only you can read and that is deleted after the call. They are never part
-  of the command line, where other users could see them. The bridge uses no
-  shell.
+- **Prompts** go to backends through stdin. Grok prompts and Claude system prompts
+  go through a temporary file that only you can read and that is deleted after
+  the call. They are never part of the command line, where other users could see
+  them. The bridge uses no shell.
 - **Arguments.** Values such as `model` and `session_id` cannot start with a dash,
   so a client cannot add flags that lift the restrictions.
 - **File access.** Without `allowed-dirs`, `research` and `analyze_code` can read
@@ -295,4 +295,5 @@ Other changes that scripts may notice:
 - **No tools are listed** — either no backend was found or the bridge is nested.
   The server instructions and stderr say which.
 - **Debugging** — `great mcp-bridge --log-level debug` logs the command line and
-  status of each call to stderr. Prompts are not logged.
+  status of each call to stderr, without the prompt. At `trace`, whole requests
+  are logged, prompts included.
