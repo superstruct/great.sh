@@ -60,10 +60,25 @@ pub fn add_homebrew() -> bool {
     false
 }
 
+fn local_bin() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".local/bin"))
+}
+
+/// Whether `~/.local/bin` is absent from `PATH`.
+pub fn local_bin_missing() -> bool {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    local_bin().is_some_and(|dir| !std::env::split_paths(&path).any(|entry| entry == dir))
+}
+
+/// Whether `~/.local/bin` exists.
+pub fn has_local_bin() -> bool {
+    local_bin().is_some_and(|dir| dir.is_dir())
+}
+
 /// Put `~/.local/bin`, used by the mise and Claude Code installers, on `PATH`.
 pub fn add_local_bin() {
-    if let Some(home) = dirs::home_dir() {
-        prepend(&home.join(".local/bin"));
+    if let Some(dir) = local_bin() {
+        prepend(&dir);
     }
 }
 

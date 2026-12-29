@@ -390,8 +390,10 @@ fn plan_mcp(plan: &mut Plan, cfg: &GreatConfig, config_path: &Path) -> Result<()
                     "differs between great.toml and .mcp.json"
                 };
                 plan.warnings.push(format!(
-                    "{name} {wanted}. great did not write that entry, or it was edited since, \
-                     so it stays as it is -- delete it from .mcp.json to let great manage it"
+                    "{name} {wanted}. It stays as it is, because great changes only entries it \
+                     recognizes as its own: not ones that were edited, or written by a version \
+                     before 0.6.0. To replace it, delete it from .mcp.json and run \
+                     `great apply` again"
                 ));
             }
             Change::Add(_) | Change::Update(_) | Change::Remove => {}
@@ -853,8 +855,12 @@ pub fn run(args: Args) -> Result<()> {
     }
     let selected = |category| should_apply(category, &args.only, &args.skip);
 
-    // Homebrew may be installed without being on this shell's PATH.
+    // Tools may be installed without being on this shell's PATH, and must not
+    // be installed again.
+    let local_bin_missing = search_path::local_bin_missing();
     search_path::add_homebrew();
+    search_path::add_local_bin();
+    search_path::add_mise_shims();
 
     let mut plan = Plan::default();
     if selected(ApplyCategory::Tools) {
@@ -886,7 +892,11 @@ pub fn run(args: Args) -> Result<()> {
     }
 
     if plan.steps.is_empty() {
-        output::success("Everything declared is already in place.");
+        if plan.warnings.is_empty() {
+            output::success("Everything declared is already in place.");
+        } else {
+            output::info("Nothing to change, apart from the warnings above.");
+        }
         println!();
     } else if !args.yes {
         if !util::can_prompt(args.non_interactive) {
@@ -956,6 +966,12 @@ pub fn run(args: Args) -> Result<()> {
             } else {
                 format!("{} steps", failures.len())
             }
+        );
+    }
+    if local_bin_missing && search_path::has_local_bin() {
+        output::warning(
+            "~/.local/bin holds installed tools but is not on your PATH. \
+             Add it with `great doctor --fix`, then open a new terminal.",
         );
     }
     output::success("Apply complete.");
