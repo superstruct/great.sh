@@ -276,7 +276,7 @@ fn merge_table(
 fn detached(item: &Item) -> Item {
     fn clear(item: &mut Item) {
         if let Item::Table(table) = item {
-            table.set_position(isize::MAX as usize);
+            table.set_position(Some(isize::MAX));
             for (_, child) in table.iter_mut() {
                 clear(child);
             }
