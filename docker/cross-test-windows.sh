@@ -24,12 +24,12 @@ cp -r /workspace/tests /build/tests
 [ -d /workspace/templates ] && cp -r /workspace/templates /build/templates
 [ -d /workspace/loop ] && cp -r /workspace/loop /build/loop
 cp /workspace/Cargo.toml /build/Cargo.toml
-[ -f /workspace/Cargo.lock ] && cp /workspace/Cargo.lock /build/Cargo.lock
+cp /workspace/Cargo.lock /build/Cargo.lock
 cd /build
 
 # Build
 echo "[2/4] Building for ${TARGET}..."
-cargo build --release --target "${TARGET}"
+cargo build --release --locked --target "${TARGET}"
 
 # Validate binary
 echo "[3/4] Validating binary..."

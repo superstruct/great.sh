@@ -3,16 +3,13 @@ FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# System dependencies
+# A C toolchain for the TLS library; jq and node for the test suite
 RUN apt-get update && apt-get install -y \
     curl \
     git \
     build-essential \
-    pkg-config \
-    libssl-dev \
-    libdbus-1-dev \
-    libsecret-1-dev \
     jq \
+    nodejs \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Rust

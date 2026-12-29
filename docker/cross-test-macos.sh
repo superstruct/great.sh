@@ -28,14 +28,14 @@ cp -r /workspace/tests /build/tests
 [ -d /workspace/templates ] && cp -r /workspace/templates /build/templates
 [ -d /workspace/loop ] && cp -r /workspace/loop /build/loop
 cp /workspace/Cargo.toml /build/Cargo.toml
-[ -f /workspace/Cargo.lock ] && cp /workspace/Cargo.lock /build/Cargo.lock
+cp /workspace/Cargo.lock /build/Cargo.lock
 cd /build
 
 # Build both targets
 echo "[2/4] Building for ${#TARGETS[@]} targets..."
 for target in "${TARGETS[@]}"; do
     echo "  -> Building ${target}..."
-    cargo build --release --target "${target}"
+    cargo build --release --locked --target "${target}"
 done
 
 # Validate binaries

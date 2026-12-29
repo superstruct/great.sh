@@ -3,7 +3,7 @@
 # Usage:
 #   docker build -f docker/cross-linux-aarch64.Dockerfile -t great-cross-aarch64 .
 #   docker run --rm -v $(pwd):/workspace great-cross-aarch64
-FROM rust:1.88-slim
+FROM rust:1.101-slim
 
 RUN apt-get update && apt-get install -y \
     gcc-aarch64-linux-gnu \

@@ -1,15 +1,14 @@
-# Fedora 39 test environment for great.sh
-FROM fedora:39
+# Fedora 44 test environment for great.sh
+FROM fedora:44
 
-# System dependencies
+# A C toolchain for the TLS library; jq and node for the test suite
 RUN dnf install -y \
     curl \
     git \
     gcc \
     make \
-    openssl-devel \
-    dbus-devel \
-    libsecret-devel \
+    jq \
+    nodejs \
     && dnf clean all
 
 # Install Rust
@@ -23,4 +22,4 @@ RUN mkdir src && echo 'fn main() {}' > src/main.rs && \
     cargo fetch && \
     rm -rf src
 
-LABEL description="great.sh test environment - Fedora 39"
+LABEL description="great.sh test environment - Fedora 44"

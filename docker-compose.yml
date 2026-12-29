@@ -2,7 +2,7 @@
 #
 # Usage:
 #   docker compose up --build ubuntu      # Test on Ubuntu 24.04
-#   docker compose up --build fedora      # Test on Fedora 39
+#   docker compose up --build fedora      # Test on Fedora 44
 #   docker compose run ubuntu bash        # Interactive shell
 #   docker compose run --build macos-cross          # Cross-compile macOS binaries
 #   docker compose run --build windows-cross        # Cross-compile Windows binary

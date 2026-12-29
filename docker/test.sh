@@ -22,19 +22,19 @@ cp -r /workspace/tests /build/tests
 cp -r /workspace/templates /build/templates
 cp -r /workspace/loop /build/loop
 cp /workspace/Cargo.toml /build/Cargo.toml
-[ -f /workspace/Cargo.lock ] && cp /workspace/Cargo.lock /build/Cargo.lock
+cp /workspace/Cargo.lock /build/Cargo.lock
 
 # Build
 echo "[2/5] Building (release)..."
-cargo build --release 2>&1
+cargo build --release --locked 2>&1
 
 # Run unit tests
 echo "[3/5] Running unit tests..."
-cargo test --release -- --nocapture 2>&1
+cargo test --release --locked -- --nocapture 2>&1
 
 # Run clippy
 echo "[4/5] Running clippy..."
-cargo clippy --release 2>&1
+cargo clippy --release --locked 2>&1
 
 # Smoke test the binary
 echo "[5/5] Smoke testing binary..."

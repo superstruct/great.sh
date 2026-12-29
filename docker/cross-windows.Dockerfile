@@ -3,7 +3,7 @@
 # Usage:
 #   docker compose build windows-cross
 #   docker compose run windows-cross
-FROM rust:1.88-slim
+FROM rust:1.101-slim
 
 RUN apt-get update && apt-get install -y \
     gcc-mingw-w64-x86-64 \
