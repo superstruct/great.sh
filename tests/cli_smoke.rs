@@ -441,7 +441,7 @@ fn template_apply_unknown_shows_error() {
         .current_dir(dir.path())
         .args(["template", "apply", "nonexistent-template"])
         .assert()
-        .success()
+        .failure()
         .stderr(predicate::str::contains("Unknown template"));
 }
 
@@ -467,7 +467,7 @@ fn mcp_add_no_config() {
         .current_dir(dir.path())
         .args(["mcp", "add", "filesystem"])
         .assert()
-        .success()
+        .failure()
         .stderr(predicate::str::contains("No great.toml found"));
 }
 
@@ -515,7 +515,7 @@ name = "test"
         .current_dir(dir.path())
         .args(["mcp", "test", "nonexistent_xyz"])
         .assert()
-        .success()
+        .failure()
         .stderr(predicate::str::contains(
             "MCP server 'nonexistent_xyz' not found",
         ));
@@ -541,7 +541,7 @@ command = "echo"
         .current_dir(dir.path())
         .args(["mcp", "test", "nonexistent_xyz"])
         .assert()
-        .success()
+        .failure()
         .stderr(predicate::str::contains(
             "MCP server 'nonexistent_xyz' not found",
         ));
@@ -638,7 +638,7 @@ fn sync_push_no_config() {
         .current_dir(dir.path())
         .args(["sync", "push"])
         .assert()
-        .success()
+        .failure()
         .stderr(predicate::str::contains("No great.toml found"));
 }
 

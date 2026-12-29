@@ -181,12 +181,11 @@ fn template_files(dir: &Path) -> Vec<String> {
 
 fn run_apply(name: &str) -> Result<()> {
     let Some(template) = content(name) else {
-        output::error(&format!("Unknown template: {}", name));
-        output::info("Available templates:");
-        for name in names() {
-            output::info(&format!("  {}", name));
-        }
-        return Ok(());
+        bail!(
+            "Unknown template: {}. Available: {}",
+            name,
+            names().join(", ")
+        );
     };
 
     let config_path = Path::new("great.toml");

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Args as ClapArgs, Subcommand};
 
 use crate::cli::output;
@@ -39,8 +39,7 @@ fn run_push() -> Result<()> {
     let config_path = match config::discover_config() {
         Ok(p) => p,
         Err(_) => {
-            output::error("No great.toml found. Nothing to sync.");
-            return Ok(());
+            bail!("No great.toml found. Nothing to sync.");
         }
     };
 
@@ -69,11 +68,11 @@ fn run_pull(apply: bool) -> Result<()> {
                 String::from_utf8(data.clone()).context("sync blob is not valid UTF-8")?;
 
             if let Err(e) = toml::from_str::<crate::config::schema::GreatConfig>(&content) {
-                output::error(&format!("Sync blob contains invalid config: {}", e));
-                output::info(
-                    "The stored config may be corrupted. Run `great sync push` to re-sync.",
+                bail!(
+                    "The stored snapshot is not a valid config: {}. \
+                     Run `great sync push` to replace it.",
+                    e
                 );
-                return Ok(());
             }
 
             if apply {

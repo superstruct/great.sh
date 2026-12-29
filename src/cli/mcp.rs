@@ -224,8 +224,7 @@ fn run_add(
     let config_path = match config::discover_config() {
         Ok(p) => p,
         Err(_) => {
-            output::error("No great.toml found. Run `great init` first.");
-            return Ok(());
+            bail!("No great.toml found. Run `great init` first.");
         }
     };
 
@@ -401,8 +400,7 @@ fn run_test(name: Option<&str>, limit: Duration) -> Result<()> {
     println!();
 
     let Ok(config_path) = config::discover_config() else {
-        output::error("No great.toml found.");
-        return Ok(());
+        bail!("No great.toml found. Run `great init` first.");
     };
     let cfg = config::load(config_path.to_str())?;
     let dir = project_dir(&config_path);
@@ -417,8 +415,7 @@ fn run_test(name: Option<&str>, limit: Duration) -> Result<()> {
         Some(n) => match servers.get_key_value(n) {
             Some(pair) => vec![pair],
             None => {
-                output::error(&format!("MCP server '{}' not found in great.toml", n));
-                return Ok(());
+                bail!("MCP server '{}' not found in great.toml", n);
             }
         },
         None => servers.iter().collect(),

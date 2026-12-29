@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 
 use crate::cli::{output, template};
@@ -37,8 +37,7 @@ pub fn run(args: Args) -> Result<()> {
 
     // Check for existing config
     if config_path.exists() && !args.force {
-        output::error("great.toml already exists. Use --force to overwrite.");
-        return Ok(());
+        bail!("great.toml already exists. Use --force to overwrite.");
     }
 
     // If template specified, use that
@@ -242,7 +241,7 @@ pub fn run(args: Args) -> Result<()> {
         });
         output::success(&format!("MCP bridge enabled with {} preset", preset));
         output::info(
-            "  Presets: minimal (1 tool) | agent (6 tools) | research (8 tools) | full (9 tools)",
+            "  Presets: minimal (1 tool) | agent (7 tools) | research (9 tools) | full (10 tools)",
         );
     }
 
@@ -251,26 +250,19 @@ pub fn run(args: Args) -> Result<()> {
     output::header("Secrets");
     eprintln!();
 
-    let mut required_secrets = vec!["ANTHROPIC_API_KEY".to_string()];
-
-    if config
-        .agents
-        .as_ref()
-        .is_some_and(|a| a.contains_key("codex"))
-    {
-        required_secrets.push("OPENAI_API_KEY".to_string());
-    }
+    // Claude Code and Codex sign in interactively, so a key is not required.
+    let mut required_secrets = Vec::new();
     if config
         .agents
         .as_ref()
         .is_some_and(|a| a.contains_key("gemini"))
     {
-        required_secrets.push("GOOGLE_API_KEY".to_string());
+        required_secrets.push("GEMINI_API_KEY".to_string());
     }
 
     config.secrets = Some(SecretsConfig {
         provider: Some("env".to_string()),
-        required: Some(required_secrets),
+        required: (!required_secrets.is_empty()).then_some(required_secrets),
     });
 
     // Platform overrides
@@ -305,8 +297,8 @@ pub fn run(args: Args) -> Result<()> {
     output::success(&format!("Created {}", config_path.display()));
     output::info("Next steps:");
     output::info("  1. Review great.toml and customize as needed");
-    output::info("  2. Set your API keys: export ANTHROPIC_API_KEY=<key>");
-    output::info("  3. Run: great apply");
+    output::info("  2. Run: great apply");
+    output::info("  3. Start Claude Code with your secrets: great vault run -- claude");
 
     Ok(())
 }
@@ -314,12 +306,11 @@ pub fn run(args: Args) -> Result<()> {
 /// Initialize from a named template, writing it directly to `config_path`.
 fn init_from_template(name: &str, config_path: &Path) -> Result<()> {
     let Some(content) = template::content(name) else {
-        output::error(&format!(
+        bail!(
             "Unknown template: {}. Available: {}",
             name,
             template::names().join(", ")
-        ));
-        return Ok(());
+        );
     };
 
     write_atomic(config_path, content.as_bytes())?;
@@ -395,9 +386,8 @@ mod tests {
     fn test_init_from_template_unknown() {
         let dir = tempfile::tempdir().expect("failed to create temp dir");
         let config_path = dir.path().join("great.toml");
-        // Unknown template should not create a file, and should return Ok
-        let result = init_from_template("nonexistent-template", &config_path);
-        assert!(result.is_ok());
+        let error = init_from_template("nonexistent-template", &config_path).unwrap_err();
+        assert!(error.to_string().contains("Unknown template"), "{error}");
         assert!(
             !config_path.exists(),
             "file should not be created for unknown template"
