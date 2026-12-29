@@ -158,9 +158,25 @@ impl Sandbox {
     }
 }
 
+/// Create an executable script.
+///
+/// A separate process writes the file. If this one did, a test starting a
+/// command in parallel could briefly inherit the open descriptor, and running
+/// the script would then fail with "text file busy".
 fn write_script(path: &Path, body: &str) {
-    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+        .unwrap();
+    assert!(writer.wait().unwrap().success());
 }
 
 /// Whether `great` will see Ubuntu or Debian, and not WSL.
@@ -920,6 +936,42 @@ fn mcp_test_times_out_and_leaves_no_process_behind() {
         .says("within 1 seconds");
     assert!(started.elapsed() < Duration::from_secs(20));
 
+    assert_all_gone(&pids);
+}
+
+#[test]
+fn interrupting_mcp_test_stops_the_server() {
+    let sandbox = Sandbox::new("[mcp.slow]\ncommand = \"slow\"\n");
+    let pids = sandbox.path("pids");
+    sandbox.fake(
+        "slow",
+        &format!("sleep 300 &\necho \"$$ $!\" > '{}'\nwait", pids.display()),
+    );
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("great"))
+        .args(["mcp", "test"])
+        .env_clear()
+        .env("HOME", sandbox.path("home"))
+        .env("PATH", sandbox.path("bin"))
+        .current_dir(sandbox.path("project"))
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !fs::read_to_string(&pids).is_ok_and(|t| t.ends_with('\n')) {
+        assert!(Instant::now() < deadline, "the server was not started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // SAFETY: signals the process started above, which has not been waited for.
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+    }
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    assert_all_gone(&pids);
+}
+
+/// Assert that every process listed in a file has ended.
+#[track_caller]
+fn assert_all_gone(pids: &Path) {
     let pids = fs::read_to_string(pids).unwrap();
     assert!(!pids.trim().is_empty());
     for pid in pids.split_whitespace() {
