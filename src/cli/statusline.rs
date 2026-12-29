@@ -1,5 +1,6 @@
 use std::fmt::Write as FmtWrite;
 use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -35,12 +36,23 @@ pub struct SessionInfo {
     pub lines_added: Option<u64>,
     /// Total lines removed in the session
     pub lines_removed: Option<u64>,
-    /// Total context tokens used (input + output)
+    /// Input tokens in the context window (cache reads and writes included)
     pub context_tokens: Option<u64>,
     /// Context window size in tokens
     pub context_window: Option<u64>,
-    /// Pre-calculated context usage percentage from upstream
+    /// Pre-calculated context usage percentage from upstream, relative to the
+    /// auto-compact window (or the full window when auto-compact is off)
     pub used_percentage: Option<f64>,
+    /// Percentage of the 5-hour rate limit consumed
+    pub five_hour_pct: Option<f64>,
+    /// Percentage of the 7-day rate limit consumed
+    pub seven_day_pct: Option<f64>,
+    /// Percentage of the gateway spend limit consumed; can exceed 100
+    pub spend_limit_pct: Option<f64>,
+    /// Reasoning effort level (e.g. "high")
+    pub effort: Option<String>,
+    /// Name of the git worktree the session is working in
+    pub worktree: Option<String>,
     /// Whether the session exceeds the 200k token threshold
     #[allow(dead_code)] // Parsed for forward-compatibility; not rendered yet.
     pub exceeds_200k: Option<bool>,
@@ -90,20 +102,21 @@ pub enum AgentStatus {
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct StatuslineConfig {
-    /// Path to the agent state file.
-    /// Default: "/tmp/great-loop/state.json"
-    pub state_file: String,
+    /// Agent state file to read when the input carries no usable session id.
+    /// Default: none, which shows no agents.
+    pub state_file: Option<String>,
 
-    /// Agents not updated within this many seconds are treated as idle.
-    /// Default: 30
+    /// Agents that started longer ago than this with no stop event are treated
+    /// as idle. Nothing refreshes a running agent, so this only has to catch
+    /// the ones that crashed. Default: 21600 (6 hours)
     pub session_timeout_secs: u64,
 }
 
 impl Default for StatuslineConfig {
     fn default() -> Self {
         Self {
-            state_file: "/tmp/great-loop/state.json".to_string(),
-            session_timeout_secs: 30,
+            state_file: None,
+            session_timeout_secs: 6 * 60 * 60,
         }
     }
 }
@@ -133,7 +146,7 @@ pub struct Args {
     #[arg(long)]
     pub no_unicode: bool,
 
-    /// Override terminal width (default: $COLUMNS or 80)
+    /// Override the output width (default: $COLUMNS less a margin, or 80)
     #[arg(long)]
     pub width: Option<u16>,
 
@@ -181,43 +194,40 @@ fn run_inner(args: Args) -> Result<()> {
     // 3. Parse stdin
     let session = parse_stdin();
 
-    // 4. Derive state file path: session-scoped if session_id present,
-    //    else fall back to config default for backward compatibility.
-    let state_file_path = match &session.session_id {
-        Some(sid)
-            if !sid.is_empty()
-                && sid.len() <= 200
-                && sid
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') =>
-        {
-            format!("/tmp/great-loop/{}/state.json", sid)
+    // 4. Read agent state: session-scoped when the session id is usable,
+    //    else the configured file, if any.
+    let base_dir = state_base_dir();
+    let (state, had_parse_error) = match (&base_dir, &session.session_id) {
+        (Some(base), Some(sid)) if is_valid_session_id(sid) => {
+            read_session_state(base, sid, config.session_timeout_secs)
         }
-        _ => config.state_file.clone(),
+        _ => match &config.state_file {
+            Some(path) => read_state(Path::new(path), config.session_timeout_secs),
+            None => (LoopState::default(), false),
+        },
     };
 
-    // 5. Read agent state
-    let (state, had_parse_error) = read_state(&state_file_path, config.session_timeout_secs);
+    // 5. Clean up stale session directories (lightweight, best-effort)
+    if let Some(base) = &base_dir {
+        cleanup_stale_sessions(base);
+    }
 
-    // 6. Clean up stale session directories (lightweight, best-effort)
-    cleanup_stale_sessions();
-
-    // 7. Resolve terminal width
-    let width = resolve_width(args.width);
+    // 6. Resolve terminal width
+    let (width, budget) = resolve_width(args.width);
     let use_unicode = !args.no_unicode;
 
-    // 8. Render
+    // 7. Render
     let line = render(
         &session,
         &state,
-        &config,
         width,
+        budget,
         use_unicode,
         args.powerline,
         had_parse_error,
     );
 
-    // 9. Print exactly one line to stdout
+    // 8. Print exactly one line to stdout
     println!("{}", line);
 
     Ok(())
@@ -284,8 +294,8 @@ fn parse_session_info_bytes(input: &[u8]) -> SessionInfo {
     // model_name: /model/display_name -> /model as string
     let model_name = root
         .pointer("/model/display_name")
-        .and_then(json_string)
-        .or_else(|| root.get("model").and_then(json_string));
+        .and_then(json_label)
+        .or_else(|| root.get("model").and_then(json_label));
 
     // model_id: /model/id
     let model_id = root.pointer("/model/id").and_then(json_string);
@@ -305,30 +315,19 @@ fn parse_session_info_bytes(input: &[u8]) -> SessionInfo {
     // lines_removed: /cost/total_lines_removed
     let lines_removed = root.pointer("/cost/total_lines_removed").and_then(json_u64);
 
-    // context_tokens: sum /context_window/total_input_tokens + total_output_tokens
+    // context_tokens: /context_window/total_input_tokens
     //   -> /context_tokens (flat)
     //   -> legacy /context_window/used_tokens, /context_window/used
-    let context_tokens = {
-        let input_tokens = root
-            .pointer("/context_window/total_input_tokens")
-            .and_then(json_u64);
-        let output_tokens = root
-            .pointer("/context_window/total_output_tokens")
-            .and_then(json_u64);
-        match (input_tokens, output_tokens) {
-            (Some(i), Some(o)) => Some(i + o),
-            (Some(i), None) => Some(i),
-            (None, Some(o)) => Some(o),
-            (None, None) => root
-                .get("context_tokens")
+    // Output tokens are left out, matching how upstream computes the percentage.
+    let context_tokens = root
+        .pointer("/context_window/total_input_tokens")
+        .and_then(json_u64)
+        .or_else(|| root.get("context_tokens").and_then(json_u64))
+        .or_else(|| {
+            root.pointer("/context_window/used_tokens")
                 .and_then(json_u64)
-                .or_else(|| {
-                    root.pointer("/context_window/used_tokens")
-                        .and_then(json_u64)
-                })
-                .or_else(|| root.pointer("/context_window/used").and_then(json_u64)),
-        }
-    };
+        })
+        .or_else(|| root.pointer("/context_window/used").and_then(json_u64));
 
     // context_window: /context_window/context_window_size
     //   -> /context_window as u64 (flat scalar)
@@ -349,6 +348,22 @@ fn parse_session_info_bytes(input: &[u8]) -> SessionInfo {
         .pointer("/context_window/used_percentage")
         .and_then(json_f64);
 
+    // Each rate-limit window may be absent independently of the others.
+    let limit_pct = |window: &str| {
+        root.pointer(&format!("/rate_limits/{window}/used_percentage"))
+            .and_then(json_f64)
+    };
+
+    // effort: /effort/level
+    let effort = root.pointer("/effort/level").and_then(json_label);
+
+    // worktree: /worktree/name (worktree sessions)
+    //   -> /workspace/git_worktree (any linked worktree)
+    let worktree = root
+        .pointer("/worktree/name")
+        .and_then(json_label)
+        .or_else(|| root.pointer("/workspace/git_worktree").and_then(json_label));
+
     // exceeds_200k: /exceeds_200k_tokens
     let exceeds_200k = root.get("exceeds_200k_tokens").and_then(|v| v.as_bool());
 
@@ -368,6 +383,11 @@ fn parse_session_info_bytes(input: &[u8]) -> SessionInfo {
         context_tokens,
         context_window,
         used_percentage,
+        five_hour_pct: limit_pct("five_hour"),
+        seven_day_pct: limit_pct("seven_day"),
+        spend_limit_pct: limit_pct("spend_limit"),
+        effort,
+        worktree,
         exceeds_200k,
         session_id,
         version,
@@ -377,6 +397,13 @@ fn parse_session_info_bytes(input: &[u8]) -> SessionInfo {
 /// Parse a JSON value into a UTF-8 string.
 fn json_string(v: &Value) -> Option<String> {
     v.as_str().map(ToString::to_string)
+}
+
+/// Parse a JSON value into text that is safe to print on the statusline:
+/// control characters are dropped, and nothing left counts as absent.
+fn json_label(v: &Value) -> Option<String> {
+    let label: String = v.as_str()?.chars().filter(|c| !c.is_control()).collect();
+    (!label.is_empty()).then_some(label)
 }
 
 /// Parse a JSON value into a non-negative integer token count.
@@ -405,14 +432,71 @@ fn json_f64(v: &Value) -> Option<f64> {
 // State file reading
 // ---------------------------------------------------------------------------
 
+/// Directory holding one state directory per session:
+/// `${XDG_STATE_HOME:-$HOME/.local/state}/great/loop`.
+///
+/// `loop/scripts/update-state.sh` writes there and resolves the same path from
+/// the same variables; change both together.
+fn state_base_dir() -> Option<PathBuf> {
+    let absolute = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    absolute("XDG_STATE_HOME")
+        .or_else(|| absolute("HOME").map(|home| home.join(".local").join("state")))
+        .map(|state| state.join("great").join("loop"))
+}
+
+/// Whether a session id is safe to use as a directory name. Mirrors the check
+/// in `update-state.sh`.
+fn is_valid_session_id(sid: &str) -> bool {
+    !sid.is_empty()
+        && sid.len() <= 200
+        && !sid.starts_with('.')
+        && sid
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Whether `path` is a real directory (not a symlink) that only the current
+/// user can access.
+fn is_private_dir(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        meta.uid() == euid && meta.mode() & 0o077 == 0
+    }
+    #[cfg(not(unix))]
+    true
+}
+
+/// Read one session's state, ignoring directories the hook script would not
+/// have created. Returns the same pair as [`read_state`].
+fn read_session_state(base: &Path, session_id: &str, timeout_secs: u64) -> (LoopState, bool) {
+    let dir = base.join(session_id);
+    if !is_private_dir(base) || !is_private_dir(&dir) {
+        return (LoopState::default(), false);
+    }
+    read_state(&dir.join("state.json"), timeout_secs)
+}
+
 /// Read and parse the agent state file.
 /// Returns `(state, had_parse_error)`.
 /// - Missing file: `(default, false)` -- not an error, just no agents.
 /// - Malformed file: `(default, true)` -- signals renderer to show ERR:state.
-fn read_state(path: &str, timeout_secs: u64) -> (LoopState, bool) {
-    // Security: reject paths containing ".." to prevent traversal.
-    if path.contains("..") {
-        return read_state("/tmp/great-loop/state.json", timeout_secs);
+/// - Path containing `..`: `(default, false)` -- never read.
+fn read_state(path: &Path, timeout_secs: u64) -> (LoopState, bool) {
+    if path.components().any(|c| c == Component::ParentDir) {
+        return (LoopState::default(), false);
     }
 
     match std::fs::read_to_string(path) {
@@ -445,33 +529,29 @@ fn apply_timeout(agents: &mut [AgentState], timeout_secs: u64) {
     }
 }
 
-/// Remove session directories under `/tmp/great-loop/` whose mtime is
-/// older than 24 hours. Best-effort: errors are silently ignored because
-/// this runs on every statusline tick (~300ms) and must never slow it down.
-fn cleanup_stale_sessions() {
-    let base = std::path::Path::new("/tmp/great-loop");
+/// Remove session directories under `base` whose mtime is older than 24 hours,
+/// left behind by sessions that never sent SessionEnd. Best-effort: errors are
+/// ignored because this runs on every tick. Symlinks are never followed.
+fn cleanup_stale_sessions(base: &Path) {
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+    if !is_private_dir(base) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(base) else {
         return;
     };
-
-    let cutoff = SystemTime::now().checked_sub(std::time::Duration::from_secs(24 * 60 * 60));
-    let Some(cutoff) = cutoff else {
+    let Some(cutoff) = SystemTime::now().checked_sub(MAX_AGE) else {
         return;
     };
 
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Ok(meta) = path.metadata() else {
+        // DirEntry::metadata does not follow symlinks.
+        let Ok(meta) = entry.metadata() else {
             continue;
         };
-        let Ok(mtime) = meta.modified() else {
-            continue;
-        };
-        if mtime < cutoff {
-            let _ = std::fs::remove_dir_all(&path);
+        if meta.is_dir() && meta.modified().is_ok_and(|mtime| mtime < cutoff) {
+            let _ = std::fs::remove_dir_all(entry.path());
         }
     }
 }
@@ -480,41 +560,74 @@ fn cleanup_stale_sessions() {
 // Width resolution
 // ---------------------------------------------------------------------------
 
-/// Determine rendering width from args, $COLUMNS, or fallback of 80.
-fn resolve_width(args_width: Option<u16>) -> u16 {
+/// Columns Claude Code reserves around the statusline; a line that uses them
+/// is cut off with an ellipsis.
+const TERMINAL_MARGIN: u16 = 4;
+
+/// Determine `(width, budget)`: the width that selects the layout, and the
+/// most columns the line may occupy. An explicit `--width` is used as given.
+fn resolve_width(args_width: Option<u16>) -> (u16, u16) {
     if let Some(w) = args_width {
-        return w;
+        return (w, w);
     }
 
-    if let Ok(cols) = std::env::var("COLUMNS") {
-        if let Ok(w) = cols.parse::<u16>() {
-            if w > 0 {
-                return w;
-            }
-        }
+    match std::env::var("COLUMNS").map(|cols| cols.parse::<u16>()) {
+        Ok(Ok(w)) if w > 0 => (w, w.saturating_sub(TERMINAL_MARGIN).max(1)),
+        _ => (80, 80 - TERMINAL_MARGIN),
     }
-
-    80
 }
 
 // ---------------------------------------------------------------------------
 // Formatting helpers
 // ---------------------------------------------------------------------------
 
-/// Compute the visible length of a string by stripping ANSI escape sequences.
+/// Position within a terminal escape sequence (ECMA-48).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Escape {
+    /// Ordinary text.
+    None,
+    /// After ESC, before the byte that says which kind of sequence this is.
+    Start,
+    /// Control sequence (`ESC [`), ended by any byte from `@` to `~`.
+    Csi,
+    /// OS command (`ESC ]`), ended by BEL or `ESC \`.
+    Osc,
+    /// After an ESC inside an OS command.
+    OscEnd,
+}
+
+impl Escape {
+    /// Consume one character: the next position, and whether the character
+    /// belongs to an escape sequence and so takes no columns.
+    fn step(self, c: char) -> (Self, bool) {
+        let next = match (self, c) {
+            (Escape::None, '\x1b') => Escape::Start,
+            (Escape::None, _) => return (Escape::None, false),
+            (Escape::Start, '[') => Escape::Csi,
+            (Escape::Start, ']') => Escape::Osc,
+            // Intermediate bytes, as in `ESC ( B`.
+            (Escape::Start, ' '..='/') => Escape::Start,
+            (Escape::Start, _) => Escape::None,
+            (Escape::Csi, '@'..='~') => Escape::None,
+            (Escape::Csi, _) => Escape::Csi,
+            (Escape::Osc, '\x07') | (Escape::OscEnd, '\\') => Escape::None,
+            (Escape::Osc, '\x1b') => Escape::OscEnd,
+            (Escape::Osc | Escape::OscEnd, _) => Escape::Osc,
+        };
+        (next, true)
+    }
+}
+
+/// Compute the visible length of a string, skipping escape sequences.
 /// Counts display columns (per UAX #11) so double-width glyphs, combining
 /// marks, and control chars are measured correctly, not as one char each.
 fn visible_len(s: &str) -> usize {
     let mut len = 0;
-    let mut in_escape = false;
+    let mut escape = Escape::None;
     for c in s.chars() {
-        if in_escape {
-            if c == 'm' {
-                in_escape = false;
-            }
-        } else if c == '\x1b' {
-            in_escape = true;
-        } else {
+        let (next, in_escape) = escape.step(c);
+        escape = next;
+        if !in_escape {
             len += UnicodeWidthChar::width(c).unwrap_or(0);
         }
     }
@@ -522,25 +635,20 @@ fn visible_len(s: &str) -> usize {
 }
 
 /// Truncate a string to at most `max_visible` visible columns.
-/// Preserves ANSI escape sequences but cuts visible characters.
+/// Preserves escape sequences but cuts visible characters.
 /// Appends a reset sequence when truncating colored output so an
 /// unclosed color/style cannot bleed past the statusline.
 fn truncate_to_width(s: &str, max_visible: usize) -> String {
     let mut out = String::with_capacity(s.len());
     let mut visible = 0;
-    let mut in_escape = false;
+    let mut escape = Escape::None;
     let mut truncated = false;
     let mut saw_escape = false;
     for c in s.chars() {
+        let (next, in_escape) = escape.step(c);
+        escape = next;
         if in_escape {
-            out.push(c);
-            if c == 'm' {
-                in_escape = false;
-            }
-        } else if c == '\x1b' {
-            in_escape = true;
             saw_escape = true;
-            out.push(c);
         } else {
             let char_width = UnicodeWidthChar::width(c).unwrap_or(0);
             // Check before pushing so a double-width glyph never straddles
@@ -549,9 +657,9 @@ fn truncate_to_width(s: &str, max_visible: usize) -> String {
                 truncated = true;
                 break;
             }
-            out.push(c);
             visible += char_width;
         }
+        out.push(c);
     }
     if truncated && saw_escape {
         out.push_str("\x1b[0m");
@@ -628,11 +736,23 @@ fn render_cost(session: &SessionInfo) -> Option<String> {
     session.cost_usd.map(|c| format!("${:.2}", c))
 }
 
+/// Color text by how much of a limit is used up.
+fn colorize_usage(text: &str, pct: f64) -> String {
+    if pct >= 80.0 {
+        text.bright_red().to_string()
+    } else if pct >= 50.0 {
+        text.yellow().to_string()
+    } else {
+        text.green().to_string()
+    }
+}
+
 /// Render context bar with percentage.
 /// Wide (>120): [####------] 42%
 /// Medium/narrow: 42%
 fn render_context_bar(session: &SessionInfo, width: u16, use_unicode: bool) -> Option<String> {
-    // Get percentage: prefer used_percentage, fallback to calculation
+    // Prefer used_percentage: it is relative to the auto-compact window, which
+    // the payload does not carry. The fallback can only use the full window.
     let pct = session.used_percentage.or_else(|| {
         let tokens = session.context_tokens? as f64;
         let window = session.context_window? as f64;
@@ -643,17 +763,6 @@ fn render_context_bar(session: &SessionInfo, width: u16, use_unicode: bool) -> O
     })?;
 
     let pct_clamped = pct.clamp(0.0, 100.0);
-
-    // Color based on percentage
-    let apply_color = |s: String| -> String {
-        if pct_clamped >= 80.0 {
-            s.bright_red().to_string()
-        } else if pct_clamped >= 50.0 {
-            s.yellow().to_string()
-        } else {
-            s.green().to_string()
-        }
-    };
 
     if width > 120 {
         // Wide: [####------] 42%
@@ -671,16 +780,55 @@ fn render_context_bar(session: &SessionInfo, width: u16, use_unicode: bool) -> O
             empty_char.repeat(empty),
             pct_clamped as u32
         );
-        Some(apply_color(bar))
+        Some(colorize_usage(&bar, pct_clamped))
     } else {
         // Medium/narrow: just "42%"
-        Some(apply_color(format!("{}%", pct_clamped as u32)))
+        let text = format!("{}%", pct_clamped as u32);
+        Some(colorize_usage(&text, pct_clamped))
     }
 }
 
 /// Render the model display name, dimmed.
 fn render_model(session: &SessionInfo) -> Option<String> {
     session.model_name.as_ref().map(|m| m.dimmed().to_string())
+}
+
+/// Render rate-limit usage (e.g. "5h 23% 7d 41%"), for the windows reported.
+fn render_rate_limits(session: &SessionInfo) -> Option<String> {
+    let parts: Vec<String> = [
+        ("5h", session.five_hour_pct),
+        ("7d", session.seven_day_pct),
+        ("spend", session.spend_limit_pct),
+    ]
+    .into_iter()
+    .filter_map(|(label, pct)| {
+        let pct = pct?.max(0.0);
+        Some(colorize_usage(&format!("{} {}%", label, pct as u32), pct))
+    })
+    .collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// Append the segments that are nice to have, most useful first, skipping any
+/// that would push the line past `budget` columns.
+fn append_optional_segments(out: &mut String, session: &SessionInfo, sep: &str, budget: usize) {
+    let segments = [
+        render_rate_limits(session),
+        session
+            .effort
+            .as_ref()
+            .map(|e| format!("effort:{}", e).dimmed().to_string()),
+        session
+            .worktree
+            .as_ref()
+            .map(|w| format!("wt:{}", w).dimmed().to_string()),
+    ];
+    for segment in segments.into_iter().flatten() {
+        let sep = if out.is_empty() { "" } else { sep };
+        if visible_len(out) + visible_len(sep) + visible_len(&segment) <= budget {
+            let _ = write!(out, "{}{}", sep, segment);
+        }
+    }
 }
 
 /// Render lines changed segment (e.g. "+12 -3").
@@ -862,7 +1010,7 @@ fn is_loop_active(agents: &[AgentState]) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Main render function. Returns the final single-line string.
-/// The output is truncated to `width` visible columns to prevent line wrapping.
+/// `width` selects the layout; the line is kept within `budget` visible columns.
 ///
 /// Three display states:
 /// - State A (no loop): session stats only
@@ -871,14 +1019,14 @@ fn is_loop_active(agents: &[AgentState]) -> bool {
 fn render(
     session: &SessionInfo,
     state: &LoopState,
-    _config: &StatuslineConfig,
     width: u16,
+    budget: u16,
     use_unicode: bool,
     powerline: bool,
     had_parse_error: bool,
 ) -> String {
     let mut out = String::with_capacity(256);
-    let w = width as usize;
+    let budget = budget as usize;
 
     let icon = if use_unicode {
         "\u{26A1}".bright_yellow().to_string()
@@ -910,9 +1058,13 @@ fn render(
         render_state_c(&mut out, session, state, &icon, &sep, width, use_unicode);
     }
 
-    // Final overflow guard -- truncate to terminal width
-    if w > 0 && visible_len(&out) > w {
-        out = truncate_to_width(&out, w);
+    if !had_parse_error {
+        append_optional_segments(&mut out, session, &sep, budget);
+    }
+
+    // Final overflow guard
+    if budget > 0 && visible_len(&out) > budget {
+        out = truncate_to_width(&out, budget);
     }
 
     out
@@ -1059,7 +1211,7 @@ mod tests {
         let info = parse_session_info_bytes(json.as_bytes());
         assert_eq!(info.model_name.as_deref(), Some("Opus 4.6"));
         assert!((info.cost_usd.unwrap() - 0.142).abs() < f64::EPSILON);
-        assert_eq!(info.context_tokens, Some(45230));
+        assert_eq!(info.context_tokens, Some(40000));
         assert_eq!(info.context_window, Some(200000));
     }
 
@@ -1092,7 +1244,7 @@ mod tests {
         let info = parse_session_info_bytes(json.as_bytes());
         assert_eq!(info.session_id.as_deref(), Some("sess-123"));
         assert!((info.cost_usd.unwrap() - 0.12).abs() < f64::EPSILON);
-        assert_eq!(info.context_tokens, Some(45230));
+        assert_eq!(info.context_tokens, Some(40000));
         assert_eq!(info.context_window, Some(200000));
     }
 
@@ -1134,8 +1286,8 @@ mod tests {
     #[test]
     fn test_default_config() {
         let config = StatuslineConfig::default();
-        assert_eq!(config.state_file, "/tmp/great-loop/state.json");
-        assert_eq!(config.session_timeout_secs, 30);
+        assert_eq!(config.state_file, None);
+        assert_eq!(config.session_timeout_secs, 6 * 60 * 60);
     }
 
     #[test]
@@ -1145,7 +1297,7 @@ state_file = "/custom/path.json"
 session_timeout_secs = 60
 "#;
         let config: StatuslineConfig = toml::from_str(toml_str).unwrap();
-        assert_eq!(config.state_file, "/custom/path.json");
+        assert_eq!(config.state_file.as_deref(), Some("/custom/path.json"));
         assert_eq!(config.session_timeout_secs, 60);
     }
 
@@ -1399,8 +1551,7 @@ session_timeout_secs = 60
             ],
             ..Default::default()
         };
-        let config = StatuslineConfig::default();
-        let line = render(&session, &state, &config, 150, true, false, false);
+        let line = render(&session, &state, 150, 150, true, false, false);
         assert!(
             line.contains("loop"),
             "active loop should show 'loop': {}",
@@ -1415,8 +1566,7 @@ session_timeout_secs = 60
         colored::control::set_override(false);
         let session = SessionInfo::default();
         let state = LoopState::default();
-        let config = StatuslineConfig::default();
-        let line = render(&session, &state, &config, 60, true, false, false);
+        let line = render(&session, &state, 60, 60, true, false, false);
         // State A with no data -- may be empty or minimal
         assert!(visible_len(&line) <= 60);
     }
@@ -1426,8 +1576,7 @@ session_timeout_secs = 60
         colored::control::set_override(false);
         let session = SessionInfo::default();
         let state = LoopState::default();
-        let config = StatuslineConfig::default();
-        let line = render(&session, &state, &config, 100, true, false, true);
+        let line = render(&session, &state, 100, 100, true, false, true);
         assert!(line.contains("ERR:state"));
     }
 
@@ -1457,8 +1606,7 @@ session_timeout_secs = 60
             ],
             ..Default::default()
         };
-        let config = StatuslineConfig::default();
-        let line = render(&session, &state, &config, 150, false, false, false);
+        let line = render(&session, &state, 150, 150, false, false, false);
         assert!(line.is_ascii(), "all characters must be ASCII: {}", line);
     }
 
@@ -1500,7 +1648,8 @@ session_timeout_secs = 60
 
     #[test]
     fn test_resolve_width_from_args() {
-        assert_eq!(resolve_width(Some(120)), 120);
+        // An explicit width is the caller's to manage: no margin is taken.
+        assert_eq!(resolve_width(Some(120)), (120, 120));
     }
 
     // --- Truncation at >30 agents ---
@@ -1541,14 +1690,19 @@ session_timeout_secs = 60
 
     #[test]
     fn test_read_state_rejects_path_traversal() {
-        let (state, err) = read_state("/tmp/../etc/passwd", 30);
-        let (_default_state, _) = read_state("/tmp/great-loop/state.json", 30);
-        let (_, default_err) = read_state("/tmp/great-loop/state.json", 30);
-        assert_eq!(
-            err, default_err,
-            "path traversal should fall back to default path behavior"
-        );
-        assert_eq!(state.agents.len(), _default_state.agents.len());
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("state.json");
+        std::fs::write(
+            &file,
+            r#"{"agents":[{"id":1,"name":"a","status":"done","updated_at":0}]}"#,
+        )
+        .unwrap();
+        assert_eq!(read_state(&file, 30).0.agents.len(), 1);
+
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let (state, err) = read_state(&dir.path().join("sub/../state.json"), 30);
+        assert!(state.agents.is_empty());
+        assert!(!err);
     }
 
     // --- Three-state idle rendering ---
@@ -1559,9 +1713,8 @@ session_timeout_secs = 60
         colored::control::set_override(false);
         let session = SessionInfo::default();
         let state = LoopState::default();
-        let config = StatuslineConfig::default();
 
-        let wide = render(&session, &state, &config, 150, true, false, false);
+        let wide = render(&session, &state, 150, 150, true, false, false);
         assert!(
             !wide.contains("idle"),
             "State A should not contain 'idle': {}",
@@ -1594,8 +1747,7 @@ session_timeout_secs = 60
             }],
             ..Default::default()
         };
-        let config = StatuslineConfig::default();
-        let line = render(&session, &state, &config, 100, true, false, false);
+        let line = render(&session, &state, 100, 100, true, false, false);
         assert!(
             line.contains("$0.14"),
             "medium mode must show cost: {}",
@@ -1718,8 +1870,7 @@ session_timeout_secs = 60
             agents,
             ..Default::default()
         };
-        let config = StatuslineConfig::default();
-        let line = render(&session, &state, &config, 130, false, false, false);
+        let line = render(&session, &state, 130, 130, false, false, false);
         assert!(
             visible_len(&line) <= 130,
             "output must not exceed width 130, got {} visible chars: {}",
@@ -1737,8 +1888,7 @@ session_timeout_secs = 60
             ..Default::default()
         };
         let state = LoopState::default();
-        let config = StatuslineConfig::default();
-        let line = render(&session, &state, &config, 150, true, false, true);
+        let line = render(&session, &state, 150, 150, true, false, true);
         assert!(line.contains("ERR:state"));
         assert!(
             !line.contains("$0.14"),
@@ -1768,15 +1918,158 @@ session_timeout_secs = 60
     }
 
     #[test]
-    fn test_session_id_path_derivation() {
-        let sid = "test-session-uuid";
-        let path = format!("/tmp/great-loop/{}/state.json", sid);
-        assert_eq!(path, "/tmp/great-loop/test-session-uuid/state.json");
+    fn test_session_id_validation() {
+        assert!(is_valid_session_id("00893aaf-19fa-41d2-8238-13269b9b3ca0"));
+        for bad in ["", ".", "..", ".hidden", "a/b", "a b", "\u{e9}"] {
+            assert!(!is_valid_session_id(bad), "{bad:?} must be rejected");
+        }
+        assert!(!is_valid_session_id(&"a".repeat(201)));
+    }
+
+    #[cfg(unix)]
+    fn private_dir(path: &Path) {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_session_state_requires_private_real_directories() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        const STATE: &str = r#"{"agents":[{"id":1,"name":"a","status":"done","updated_at":0}]}"#;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().join("loop");
+        private_dir(&base);
+        private_dir(&base.join("ok"));
+        std::fs::write(base.join("ok/state.json"), STATE).unwrap();
+        let count = |sid: &str| read_session_state(&base, sid, 30).0.agents.len();
+        assert_eq!(count("ok"), 1);
+
+        // A link to a readable state directory is not followed.
+        symlink(base.join("ok"), base.join("linked")).unwrap();
+        assert_eq!(count("linked"), 0);
+
+        // Nor is a directory other users could have written to.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(count("ok"), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cleanup_removes_only_old_session_directories() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().join("loop");
+        cleanup_stale_sessions(&base); // missing directory is fine
+
+        private_dir(&base);
+        let outside = tmp.path().join("outside");
+        for dir in [&base.join("old"), &base.join("new"), &outside] {
+            private_dir(dir);
+        }
+        std::os::unix::fs::symlink(&outside, base.join("link")).unwrap();
+        let old = SystemTime::now() - std::time::Duration::from_secs(25 * 60 * 60);
+        for dir in [&base.join("old"), &outside] {
+            let handle = std::fs::File::open(dir).unwrap();
+            handle.set_modified(old).unwrap();
+        }
+
+        cleanup_stale_sessions(&base);
+        assert!(!base.join("old").exists());
+        assert!(base.join("new").exists());
+        assert!(outside.exists());
+        assert!(base.join("link").exists());
+    }
+
+    // --- Escape sequences ---
+
+    #[test]
+    fn test_visible_len_ends_csi_on_any_final_byte() {
+        assert_eq!(visible_len("\x1b[2Kab"), 2); // erase line
+        assert_eq!(visible_len("\x1b[1;5Hab"), 2); // cursor position
+        assert_eq!(visible_len("\x1b[200~ab"), 2); // '~' ends the range
+        assert_eq!(visible_len("\x1b[?25hab"), 2); // private parameters
+        assert_eq!(visible_len("\x1b(Bab"), 2); // charset, not a CSI
     }
 
     #[test]
-    fn test_cleanup_stale_sessions_no_crash_on_missing_dir() {
-        cleanup_stale_sessions();
+    fn test_visible_len_skips_osc_links() {
+        let bel = "\x1b]8;;https://example.com\x07link\x1b]8;;\x07";
+        let st = "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\";
+        assert_eq!(visible_len(bel), 4);
+        assert_eq!(visible_len(st), 4);
+    }
+
+    #[test]
+    fn test_truncate_counts_text_after_non_sgr_sequence() {
+        assert_eq!(truncate_to_width("\x1b[2Kabcdef", 3), "\x1b[2Kabc\x1b[0m");
+    }
+
+    // --- Documented Claude Code payload ---
+
+    /// The full example from the Claude Code statusline documentation.
+    const DOCUMENTED: &str = include_str!("../../tests/fixtures/statusline_full.json");
+
+    #[test]
+    fn test_parse_documented_payload() {
+        let info = parse_session_info_bytes(DOCUMENTED.as_bytes());
+        assert_eq!(info.used_percentage, Some(8.0));
+        assert_eq!(info.context_tokens, Some(15500), "input tokens only");
+        assert_eq!(info.five_hour_pct, Some(23.5));
+        assert_eq!(info.seven_day_pct, Some(41.2));
+        assert_eq!(info.spend_limit_pct, Some(62.8));
+        assert_eq!(info.effort.as_deref(), Some("high"));
+        assert_eq!(info.worktree.as_deref(), Some("my-feature"));
+    }
+
+    #[test]
+    fn test_optional_segments_appear_only_when_they_fit() {
+        colored::control::set_override(false);
+        let info = parse_session_info_bytes(DOCUMENTED.as_bytes());
+        let state = LoopState::default();
+        let line = |budget| render(&info, &state, 100, budget, false, false, false);
+        assert_eq!(
+            line(96),
+            "8% | $0.01 | +156 -23 | 5h 23% 7d 41% spend 62% | effort:high | wt:my-feature"
+        );
+        // A segment that does not fit is dropped whole; a shorter one may stay.
+        assert_eq!(line(40), "8% | $0.01 | +156 -23 | effort:high");
+        assert_eq!(line(24), "8% | $0.01 | +156 -23");
+    }
+
+    #[test]
+    fn test_labels_cannot_inject_control_characters() {
+        let json = br#"{"effort":{"level":"hi\u001b[2Jgh"},"worktree":{"name":"\n"}}"#;
+        let info = parse_session_info_bytes(json);
+        assert_eq!(info.effort.as_deref(), Some("hi[2Jgh"));
+        assert_eq!(info.worktree, None);
+    }
+
+    #[test]
+    fn test_context_fallback_ignores_output_tokens() {
+        colored::control::set_override(false);
+        // used_percentage is null until the first response and after /compact.
+        let json = br#"{"context_window":{"used_percentage":null,"total_input_tokens":50000,"total_output_tokens":40000,"context_window_size":200000}}"#;
+        let info = parse_session_info_bytes(json);
+        assert_eq!(render_context_bar(&info, 80, false).unwrap(), "25%");
+    }
+
+    #[test]
+    fn test_long_running_agent_stays_running() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let timeout = StatuslineConfig::default().session_timeout_secs;
+        let agent = |age| AgentState {
+            id: 1,
+            name: "a".into(),
+            status: AgentStatus::Running,
+            updated_at: now - age,
+        };
+        let mut agents = [agent(2 * 60 * 60), agent(7 * 60 * 60)];
+        apply_timeout(&mut agents, timeout);
+        assert_eq!(agents[0].status, AgentStatus::Running);
+        assert_eq!(agents[1].status, AgentStatus::Idle);
     }
 
     // --- New tests for official schema support ---
@@ -1791,7 +2084,7 @@ session_timeout_secs = 60
         assert_eq!(info.total_duration_ms, Some(5000));
         assert_eq!(info.lines_added, Some(12));
         assert_eq!(info.lines_removed, Some(3));
-        assert_eq!(info.context_tokens, Some(84000)); // 80000 + 4000
+        assert_eq!(info.context_tokens, Some(80000));
         assert_eq!(info.context_window, Some(200000));
         assert!((info.used_percentage.unwrap() - 42.0).abs() < f64::EPSILON);
         assert_eq!(info.session_id.as_deref(), Some("sess-1"));
@@ -1930,8 +2223,7 @@ session_timeout_secs = 60
             ..Default::default()
         };
         let state = LoopState::default();
-        let config = StatuslineConfig::default();
-        let line = render(&session, &state, &config, 150, true, false, false);
+        let line = render(&session, &state, 150, 150, true, false, false);
         assert!(
             !line.contains("loop"),
             "State A should not contain 'loop': {}",
@@ -1978,8 +2270,7 @@ session_timeout_secs = 60
             ],
             ..Default::default()
         };
-        let config = StatuslineConfig::default();
-        let line = render(&session, &state, &config, 150, true, false, false);
+        let line = render(&session, &state, 150, 150, true, false, false);
         assert!(
             line.contains('3'),
             "State B should show done count: {}",
@@ -2036,8 +2327,7 @@ session_timeout_secs = 60
             ],
             ..Default::default()
         };
-        let config = StatuslineConfig::default();
-        let line = render(&session, &state, &config, 150, true, false, false);
+        let line = render(&session, &state, 150, 150, true, false, false);
         assert!(
             line.contains("loop"),
             "State C should contain 'loop': {}",
@@ -2072,8 +2362,7 @@ session_timeout_secs = 60
             }],
             ..Default::default()
         };
-        let config = StatuslineConfig::default();
-        let line = render(&session, &state, &config, 150, true, true, false);
+        let line = render(&session, &state, 150, 150, true, true, false);
         assert!(
             line.contains('\u{E0B1}'),
             "powerline mode should use chevron: {}",

@@ -1098,9 +1098,15 @@ fn statusline_context_window_object_preserves_session_state_lookup() {
             .unwrap()
             .as_secs()
     );
-    let state_dir = std::path::Path::new("/tmp/great-loop").join(&session_id);
-    let _ = std::fs::remove_dir_all(&state_dir);
+    let state_home = TempDir::new().unwrap();
+    let base_dir = state_home.path().join("great/loop");
+    let state_dir = base_dir.join(&session_id);
     std::fs::create_dir_all(&state_dir).unwrap();
+    #[cfg(unix)]
+    for dir in [&base_dir, &state_dir] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1119,14 +1125,13 @@ fn statusline_context_window_object_preserves_session_state_lookup() {
 
     let output = great()
         .args(["statusline", "--width", "120", "--no-color", "--no-unicode"])
+        .env("XDG_STATE_HOME", state_home.path())
         .write_stdin(format!(
             r#"{{"session_id":"{}","cost_usd":0.12,"context_window":{{"used_tokens":1000,"max_tokens":200000,"used_percentage":50.0,"context_window_size":200000}}}}"#,
             session_id
         ))
         .output()
         .expect("failed to run");
-
-    let _ = std::fs::remove_dir_all(&state_dir);
 
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);

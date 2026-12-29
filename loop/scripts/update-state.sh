@@ -1,127 +1,135 @@
 #!/usr/bin/env bash
-# update-state.sh -- Claude Code hook handler for great-loop state tracking
-# Receives JSON on stdin from Claude Code. Writes session-scoped state file.
-# Dependencies: jq (required)
-set -euo pipefail
+# update-state.sh -- records which subagents are running, for `great statusline`.
+#
+# Claude Code hook handler: reads the event JSON on stdin and maintains
+#   ${XDG_STATE_HOME:-$HOME/.local/state}/great/loop/<session_id>/state.json
+# `great statusline` resolves the same path; change both together.
+#
+# It must never disturb a session: every path exits 0 and prints nothing.
+# Requires jq. Without it no state is written and the statusline shows no agents.
 
-# --- Dependency check: jq is required; degrade silently if missing ---
-# (never block Claude Code — statusline just shows 'idle' without state)
-command -v jq >/dev/null 2>&1 || exit 0
+exec >/dev/null 2>&1
+umask 077
+export LC_ALL=C
 
-# --- Read stdin ---
-INPUT="$(cat)"
+command -v jq || exit 0
 
-# --- Extract common fields ---
-SESSION_ID="$(echo "$INPUT" | jq -r '.session_id // empty')"
-EVENT="$(echo "$INPUT" | jq -r '.hook_event_name // empty')"
+# One line per field, so that an empty field keeps its position.
+{
+  IFS= read -r SESSION_ID
+  IFS= read -r EVENT
+  IFS= read -r AGENT_ID
+  IFS= read -r AGENT_TYPE
+  IFS= read -r IN_FLIGHT
+} < <(jq -r '
+  def field: if type == "string" then gsub("[\n\r]"; " ") else "" end;
+  (.session_id | field),
+  (.hook_event_name | field),
+  (.agent_id | field),
+  (.agent_type | field),
+  (.background_tasks | if type == "array" then length else "unknown" end)
+')
 
-# Bail silently if missing critical fields (do not block Claude Code)
-if [[ -z "$SESSION_ID" || -z "$EVENT" ]]; then
-  exit 0
-fi
+# The session id becomes a directory name.
+[[ "$SESSION_ID" =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]*$ && ${#SESSION_ID} -le 200 ]] || exit 0
 
-# --- Validate session_id (defense-in-depth against path traversal) ---
-if [[ ! "$SESSION_ID" =~ ^[a-zA-Z0-9._-]+$ ]]; then
-  exit 0
-fi
-if [[ ${#SESSION_ID} -gt 200 ]]; then
-  exit 0
-fi
-
-# --- Derive paths ---
-STATE_DIR="/tmp/great-loop/${SESSION_ID}"
-STATE_FILE="${STATE_DIR}/state.json"
-
-# --- Handle SessionEnd: cleanup and exit ---
-if [[ "$EVENT" == "SessionEnd" ]]; then
-  rm -rf "$STATE_DIR"
-  exit 0
-fi
-
-# --- Ensure state directory exists ---
-mkdir -p "$STATE_DIR"
-
-NOW="$(date +%s)"
-
-# --- Determine agent identity and status ---
 case "$EVENT" in
   SubagentStart)
-    AGENT_KEY="$(echo "$INPUT" | jq -r '.agent_id // empty')"
-    NEW_STATUS="running"
+    # Internal agents (prompt suggestions, side questions) have no type.
+    [[ -n "$AGENT_ID" && -n "$AGENT_TYPE" ]] || exit 0
     ;;
-  SubagentStop)
-    AGENT_KEY="$(echo "$INPUT" | jq -r '.agent_id // empty')"
-    NEW_STATUS="done"
-    ;;
-  TeammateIdle)
-    AGENT_KEY="$(echo "$INPUT" | jq -r '.teammate_name // empty')"
-    NEW_STATUS="idle"
-    ;;
-  TaskCompleted)
-    # Use teammate_name if present (team context), else task_id
-    AGENT_KEY="$(echo "$INPUT" | jq -r '.teammate_name // .task_id // empty')"
-    NEW_STATUS="done"
+  SubagentStop | TeammateIdle)
+    # Older versions omit agent_id on TeammateIdle. The name alone cannot be
+    # matched to a started agent, and guessing would count it twice.
+    [[ -n "$AGENT_ID" ]] || exit 0
     ;;
   Stop)
-    AGENT_KEY="main"
-    NEW_STATUS="done"
+    # With nothing in flight, an agent still marked running was interrupted.
+    [[ "$IN_FLIGHT" == 0 ]] || exit 0
     ;;
-  *)
-    # Unknown event -- ignore silently
-    exit 0
-    ;;
+  SessionEnd) ;;
+  *) exit 0 ;;
 esac
 
-# Bail if we could not determine an agent key
-if [[ -z "$AGENT_KEY" ]]; then
+# --- Resolve the state directory (XDG ignores relative values) ---
+case "${XDG_STATE_HOME:-}" in
+  /*) BASE_DIR="$XDG_STATE_HOME/great/loop" ;;
+  *)
+    [[ "${HOME:-}" == /* ]] || exit 0
+    BASE_DIR="$HOME/.local/state/great/loop"
+    ;;
+esac
+SESSION_DIR="$BASE_DIR/$SESSION_ID"
+STATE_FILE="$SESSION_DIR/state.json"
+
+# A real directory that we own, not a link planted by someone else.
+is_own_dir() { [[ -d "$1" && ! -L "$1" && -O "$1" ]]; }
+
+if [[ "$EVENT" == SubagentStart ]]; then
+  mkdir -p "$SESSION_DIR"
+  is_own_dir "$BASE_DIR" && is_own_dir "$SESSION_DIR" || exit 0
+  chmod 700 "$BASE_DIR" "$SESSION_DIR" || exit 0
+else
+  # Only a start creates state; there is nothing to update before one.
+  is_own_dir "$BASE_DIR" && is_own_dir "$SESSION_DIR" || exit 0
+fi
+
+if [[ "$EVENT" == SessionEnd ]]; then
+  rm -rf -- "$SESSION_DIR"
   exit 0
 fi
 
-# --- Atomic state update (serialized with flock on Linux) ---
-# Read current state, upsert agent, write to temp, then mv.
-TMPFILE="${STATE_DIR}/state.json.tmp.$$"
+# --- Serialize writers: agents start and stop in parallel ---
+TMP_FILE="$SESSION_DIR/state.json.$$"
+LOCK_DIR=""
+trap 'rm -f -- "$TMP_FILE"; [[ -z "$LOCK_DIR" ]] || rmdir -- "$LOCK_DIR"' EXIT
 
-# Clean up temp file on any exit (including set -e failures)
-trap 'rm -f "$TMPFILE"' EXIT
-
-# flock is Linux-only (util-linux). On macOS it is absent unless installed
-# via Homebrew; we degrade gracefully to the racy-but-mostly-correct path.
-# -w 5 bounds the wait. On timeout we DROP this update rather than do an
-# unlocked read-modify-write that could clobber a concurrent writer — with
-# many teammates/subagents firing hooks in parallel, a lost single update
-# is recoverable; a corrupted state file is not.
-if command -v flock >/dev/null 2>&1; then
-  exec 9>"${STATE_DIR}/.lock"
+if command -v flock; then
+  # After 5 s, drop this update rather than overwrite another writer's.
+  exec 9>"$SESSION_DIR/.lock" || exit 0
   flock -w 5 9 || exit 0
+else
+  # macOS has no flock. mkdir is atomic; the lock is held for milliseconds, so
+  # one that outlives 5 s was abandoned: clear it for the next event.
+  tries=0
+  until mkdir "$SESSION_DIR/.lock.d"; do
+    tries=$((tries + 1))
+    if ((tries >= 100)); then
+      rmdir "$SESSION_DIR/.lock.d"
+      exit 0
+    fi
+    sleep 0.05
+  done
+  LOCK_DIR="$SESSION_DIR/.lock.d"
 fi
 
-# Initialize state file if absent or corrupt (inside the lock, so
-# concurrent racers cannot reset started_at or drop each other's agents).
-if [[ ! -f "$STATE_FILE" ]] || ! jq empty "$STATE_FILE" 2>/dev/null; then
-  INIT_TMP="${STATE_DIR}/state.json.init.$$"
-  echo "{\"loop_id\":\"${SESSION_ID}\",\"started_at\":${NOW},\"agents\":[]}" > "$INIT_TMP"
-  mv "$INIT_TMP" "$STATE_FILE"
+NOW="$(date +%s)"
+if ! jq -e '.agents | type == "array"' "$STATE_FILE"; then
+  [[ "$EVENT" == SubagentStart ]] || exit 0
+  jq -n --arg id "$SESSION_ID" --argjson now "$NOW" \
+    '{loop_id: $id, started_at: $now, agents: []}' >"$TMP_FILE" || exit 0
+  mv -f -- "$TMP_FILE" "$STATE_FILE" || exit 0
 fi
 
-jq --arg key "$AGENT_KEY" \
-   --arg status "$NEW_STATUS" \
-   --argjson now "$NOW" \
-   '
-   # Find existing agent index by matching .name == $key
-   (.agents | map(.name) | index($key)) as $idx |
-   if $idx != null then
-     # Update existing agent
-     .agents[$idx].status = $status |
-     .agents[$idx].updated_at = $now
-   else
-     # Append new agent with next sequential id
-     .agents += [{
-       "id": ((.agents | map(.id) | max // 0) + 1),
-       "name": $key,
-       "status": $status,
-       "updated_at": $now
-     }]
-   end
-   ' "$STATE_FILE" > "$TMPFILE" && mv "$TMPFILE" "$STATE_FILE"
+# Agents are keyed by agent_id throughout. Only SubagentStart adds one, so a
+# stop for an internal agent that never started leaves the count alone.
+jq --arg event "$EVENT" --arg key "$AGENT_ID" --argjson now "$NOW" '
+  def set(status): .status = status | .updated_at = $now;
+  if $event == "SubagentStart" then
+    if any(.agents[]; .name == $key) then
+      (.agents[] | select(.name == $key)) |= set("running")
+    else
+      .agents += [
+        {id: ((.agents | map(.id) | max // 0) + 1), name: $key} | set("running")
+      ]
+    end
+  elif $event == "SubagentStop" then
+    (.agents[] | select(.name == $key)) |= set("done")
+  elif $event == "TeammateIdle" then
+    (.agents[] | select(.name == $key)) |= set("idle")
+  else
+    (.agents[] | select(.status == "running")) |= set("done")
+  end
+' "$STATE_FILE" >"$TMP_FILE" && mv -f -- "$TMP_FILE" "$STATE_FILE"
 
 exit 0
