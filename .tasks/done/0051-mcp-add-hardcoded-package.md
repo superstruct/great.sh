@@ -5,7 +5,7 @@
 | Priority | P3 |
 | Type | bug |
 | Module | `src/cli/mcp.rs` |
-| Status | backlog |
+| Status | done |
 | Estimated Complexity | M |
 
 ## Problem
@@ -26,3 +26,7 @@ the config file when the name is unknown. Do not silently guess a package.
 - Known names (e.g. filesystem, memory, playwright, context7) produce working configs
 - Unknown names produce an explicit warning and a placeholder that fails validation until edited
 - Test coverage for both paths
+
+## Outcome (2026-12-30)
+
+`src/mcp/known.rs` lists 13 servers, each checked against its registry or endpoint. For any other name `great mcp add` requires `--command` or `--url`; a placeholder entry would only have moved the failure.

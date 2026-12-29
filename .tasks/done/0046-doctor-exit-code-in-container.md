@@ -5,7 +5,7 @@
 | Priority | P3 |
 | Type | bug |
 | Module | `src/cli/doctor.rs`, `test-in-docker.sh` |
-| Status | backlog |
+| Status | done |
 | Estimated Complexity | S |
 
 ## Problem
@@ -35,3 +35,7 @@ The test `doctor notes root/sudo status` also fails — doctor output doesn't me
 ## Evidence
 
 Docker test run 2026-03-04. Doctor correctly detects missing tools and exits 1.
+
+## Outcome (2026-12-30)
+
+`test-in-docker.sh` now expects exit code 1 where a bare container really has problems. `doctor` is unchanged: reporting missing tools as a failure is correct.

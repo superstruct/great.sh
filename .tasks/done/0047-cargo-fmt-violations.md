@@ -5,7 +5,7 @@
 | Priority | P3 |
 | Type | chore |
 | Module | `src/platform/detection.rs`, `tests/cli_smoke.rs` |
-| Status | backlog |
+| Status | done |
 | Estimated Complexity | XS |
 
 ## Problem
@@ -22,3 +22,7 @@ Run `cargo fmt` to auto-fix all violations.
 ## Evidence
 
 Docker test run 2026-03-04. `cargo fmt --check` exits 1 with 6 formatting diffs.
+
+## Outcome (2026-12-30)
+
+Already clean; `cargo fmt --check` passes and CI enforces it.

@@ -5,7 +5,7 @@
 | Priority | P3 |
 | Type | bug |
 | Module | `src/cli/statusline.rs` |
-| Status | backlog |
+| Status | done |
 | Estimated Complexity | S |
 
 ## Problem
@@ -21,3 +21,7 @@ practical impact today because the statusline only emits SGR color codes.
 - Non-SGR CSI sequences (final byte in `@`–`~`) are treated as zero-width
 - Existing SGR handling and truncation reset behavior unchanged
 - Regression test with a cursor-movement escape mixed into colored text
+
+## Outcome (2026-12-30)
+
+Escape parsing handles every CSI final byte, plus OSC and charset sequences.

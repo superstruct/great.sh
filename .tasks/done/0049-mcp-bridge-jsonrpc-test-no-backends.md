@@ -5,7 +5,7 @@
 | Priority | P3 |
 | Type | test |
 | Module | `test-in-docker.sh`, `src/mcp/bridge/` |
-| Status | backlog |
+| Status | done |
 | Estimated Complexity | S |
 
 ## Problem
@@ -34,3 +34,7 @@ Option 2 is the simplest; option 1 is the most useful long-term.
 ## Evidence
 
 Docker test run 2026-03-04 on Ubuntu 24.04. All 5 mcp-bridge JSON-RPC tests fail because no backend CLIs are available.
+
+## Outcome (2026-12-30)
+
+The premise was out of date: the bridge starts without backends, answers the handshake and lists no tools. The Docker suite now checks that. `tests/mcp_bridge.rs` covers the full protocol with a fake backend CLI (`tests/fixtures/bridge/fake-cli.sh`).

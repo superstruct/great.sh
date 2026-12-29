@@ -5,7 +5,7 @@
 | Priority | P2 |
 | Type | bug |
 | Module | `src/vault/mod.rs` |
-| Status | backlog |
+| Status | done |
 | Estimated Complexity | M |
 
 ## Problem
@@ -28,3 +28,7 @@ the CLI's stderr attached.
 - Locked/unauthenticated provider produces an actionable error, not a silent miss
 - Genuinely missing keys still return None without error
 - Unit tests using a fake provider binary cover both paths
+
+## Outcome (2026-12-30)
+
+Providers tell a missing secret from one they could not read, and `great apply`, `great status` and the new `great vault run` resolve secrets through the configured provider.
