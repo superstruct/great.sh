@@ -97,8 +97,8 @@ pub fn run(args: Args) -> Result<()> {
         check_mcp_servers(&mut result, cfg, path);
     }
 
-    // 7b. MCP Bridge backend checks (always check -- auto-approve warning
-    // should appear even without [mcp-bridge] config when Claude is on PATH)
+    // 7b. MCP bridge checks, also without an [mcp-bridge] section: the bridge
+    // can be registered with an MCP client directly.
     check_mcp_bridge(
         &mut result,
         loaded_config.as_ref().map(|(p, c)| (p.as_path(), c)),
@@ -612,8 +612,9 @@ fn check_mcp_servers(result: &mut DiagnosticResult, cfg: &GreatConfig, config_pa
     println!();
 }
 
-/// Check MCP bridge backend availability, auto-approve status, and .mcp.json registration.
+/// Check MCP bridge backend availability, access level, and .mcp.json registration.
 fn check_mcp_bridge(result: &mut DiagnosticResult, project: Option<(&Path, &GreatConfig)>) {
+    use crate::config::schema::AccessLevel;
     use crate::mcp::bridge::backends::all_backend_specs;
     let bridge_config = project.and_then(|(_, cfg)| cfg.mcp_bridge.as_ref());
 
@@ -654,21 +655,21 @@ fn check_mcp_bridge(result: &mut DiagnosticResult, project: Option<(&Path, &Grea
         );
     }
 
-    // Warn about auto-approve flags
-    let auto_approve_enabled = bridge_config.and_then(|b| b.auto_approve).unwrap_or(true);
-
-    if command_exists("claude") {
-        if auto_approve_enabled {
+    if any_found {
+        let access = bridge_config
+            .and_then(|bridge| bridge.access_level())
+            .unwrap_or_default();
+        let message = format!("Bridge backends run with {} access", access.as_str());
+        if access == AccessLevel::Full {
             warn(
                 result,
-                "Claude backend uses --dangerously-skip-permissions (auto-approve enabled). \
-                 Set auto-approve = false in [mcp-bridge] to disable.",
+                &format!(
+                    "{message}: no sandbox and no approval prompts. \
+                     Set access = \"read-only\" in [mcp-bridge] unless you need this."
+                ),
             );
         } else {
-            pass(
-                result,
-                "Claude backend: auto-approve disabled (--dangerously-skip-permissions suppressed)",
-            );
+            pass(result, &message);
         }
     }
 
