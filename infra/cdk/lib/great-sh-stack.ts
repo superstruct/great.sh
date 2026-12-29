@@ -151,17 +151,17 @@ export class GreatShStack extends cdk.Stack {
 
     const oidcProviderArn = `arn:aws:iam::${accountId}:oidc-provider/token.actions.githubusercontent.com`;
 
+    // A job's subject has this form only while the job has no `environment`;
+    // pull requests and other branches get a different one and are refused.
+    const oidcSubjectPrefix = 'repo:superstruct/great.sh:ref';
+
     const cdkDeployRole = new iam.Role(this, 'CdkDeployRole', {
       roleName: 'great-sh-cdk-deploy',
       description: 'Role for GitHub Actions to deploy great.sh CDK stacks via OIDC',
       assumedBy: new iam.WebIdentityPrincipal(oidcProviderArn, {
         StringEquals: {
           'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com',
-        },
-        StringLike: {
-          'token.actions.githubusercontent.com:sub': [
-            'repo:superstruct/great.sh:*',
-          ],
+          'token.actions.githubusercontent.com:sub': `${oidcSubjectPrefix}:refs/heads/release`,
         },
       }),
       maxSessionDuration: cdk.Duration.hours(2),
@@ -201,7 +201,8 @@ export class GreatShStack extends cdk.Stack {
         },
         StringLike: {
           'token.actions.githubusercontent.com:sub': [
-            'repo:superstruct/great.sh:*',
+            `${oidcSubjectPrefix}:refs/heads/release`,
+            `${oidcSubjectPrefix}:refs/tags/v*`,
           ],
         },
       }),
