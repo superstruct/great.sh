@@ -17,6 +17,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::time::timeout;
 
+use crate::platform::sigpipe::IgnoreSigpipe;
+
 const LEGACY_VERSION: &str = "2025-11-25";
 const MODERN_VERSION: &str = "2026-07-28";
 /// Largest message accepted from a server.
@@ -78,6 +80,8 @@ impl std::error::Error for Interrupted {}
 /// it is interrupted: they run in a process group of their own, which the
 /// terminal's Ctrl-C does not reach.
 pub async fn probe(target: &Target, limit: Duration) -> Result<Outcome> {
+    // A server that exits at once closes the pipe we write to.
+    let _guard = IgnoreSigpipe::new();
     match target {
         Target::Stdio { .. } => probe_stdio(target, limit).await,
         Target::Http { url, headers } => {

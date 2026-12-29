@@ -3,6 +3,7 @@ pub mod package_manager;
 pub mod privilege;
 pub mod runtime;
 pub mod search_path;
+pub mod sigpipe;
 pub mod tools;
 
 pub use detection::{

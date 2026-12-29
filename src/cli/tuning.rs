@@ -5,6 +5,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::cli::output;
 use crate::platform::package_manager::run;
+use crate::platform::sigpipe::IgnoreSigpipe;
 use crate::platform::Privileges;
 
 /// Minimum recommended value for inotify max_user_watches.
@@ -52,6 +53,7 @@ pub fn write_as_root(privileges: Privileges, path: &str, contents: &str) -> Resu
         .spawn()
         .with_context(|| format!("failed to write {path}"))?;
     if let Some(mut stdin) = child.stdin.take() {
+        let _guard = IgnoreSigpipe::new();
         stdin
             .write_all(contents.as_bytes())
             .with_context(|| format!("failed to write {path}"))?;

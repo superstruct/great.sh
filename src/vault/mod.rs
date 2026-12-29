@@ -13,6 +13,7 @@ use std::process::{Command, Output, Stdio};
 
 use crate::config::GreatConfig;
 use crate::platform::command_exists;
+use crate::platform::sigpipe::IgnoreSigpipe;
 
 /// A secret's value. It cannot be printed by accident: there is no `Display`,
 /// and `Debug` hides the contents.
@@ -121,6 +122,7 @@ fn run_cli(
     if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
         // A CLI that exits early closes the pipe; its exit status and stderr
         // then explain why, so a write error here is not reported itself.
+        let _guard = IgnoreSigpipe::new();
         let _ = stdin.write_all(input.as_bytes());
     }
     child.wait_with_output().map_err(failed)
