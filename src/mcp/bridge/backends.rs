@@ -293,11 +293,10 @@ pub fn build_command(
         Backend::Grok => {
             args.add(["--output-format", "streaming-messages-json"]);
             match access {
-                // Grok carries on unsandboxed when the kernel lacks support,
-                // so the tool list and permission mode back the sandbox up.
+                // Not `--sandbox read-only`: on Linux it refuses to start
+                // without bubblewrap. Without shell, edit and MCP tools there
+                // is nothing left that could write.
                 AccessLevel::ReadOnly => args.add([
-                    "--sandbox",
-                    "read-only",
                     "--permission-mode",
                     "dontAsk",
                     "--tools",
@@ -305,6 +304,7 @@ pub fn build_command(
                     "--deny",
                     "mcp__*",
                 ]),
+                // Here only the sandbox keeps edits inside the directory.
                 AccessLevel::WorkspaceWrite => {
                     args.add(["--sandbox", "workspace", "--permission-mode", "acceptEdits"]);
                 }
@@ -482,8 +482,7 @@ mod tests {
         assert_eq!(
             LEVELS.map(|access| args("grok", &hello(), access)),
             [
-                "--output-format streaming-messages-json --sandbox read-only \
-                 --permission-mode dontAsk \
+                "--output-format streaming-messages-json --permission-mode dontAsk \
                  --tools read_file,grep,list_dir,web_search,web_fetch \
                  --deny mcp__* --prompt-file FILE.txt",
                 "--output-format streaming-messages-json --sandbox workspace \
