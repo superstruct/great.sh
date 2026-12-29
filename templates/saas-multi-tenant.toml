@@ -8,6 +8,9 @@ python = "3.12"
 
 # Templates can declare their own CLI tools — `great apply` installs them
 # alongside any tools the user has added manually to their great.toml.
+# A tool great does not know needs its package spelled out:
+#   my-tool = { manager = "npm", package = "@scope/my-tool", binary = "mytool" }
+# where manager is brew, brew-cask, npm, apt or cargo.
 [tools.cli]
 pnpm = "latest"
 uv = "latest"
