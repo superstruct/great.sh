@@ -10,7 +10,6 @@ model = "sonnet"
 
 [secrets]
 provider = "env"
-required = ["ANTHROPIC_API_KEY"]
 
 [mcp-bridge]
 preset = "minimal"
