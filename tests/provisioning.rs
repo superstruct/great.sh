@@ -490,6 +490,25 @@ fn docker_is_installed_without_touching_the_docker_group() {
     assert!(!log.contains("usermod"), "{log}");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn vault_run_supplies_secrets_named_in_server_arguments() {
+    let sandbox = Sandbox::new(
+        "[mcp.a]\ncommand = \"srv\"\nargs = [\"--token\", \"${ARG_TOKEN}\"]\n\
+         [secrets]\nprovider = \"keychain\"\n",
+    );
+    fake_keyring(&sandbox);
+    sandbox
+        .great(&["vault", "run", "--", "bash", "-c", "true"])
+        .fails()
+        .says("ARG_TOKEN");
+    fs::write(sandbox.path("keyring/ARG_TOKEN"), SECRET).unwrap();
+    sandbox
+        .great(&["vault", "run", "--", "bash", "-c", "[ -n \"$ARG_TOKEN\" ]"])
+        .ok()
+        .never_says(SECRET);
+}
+
 #[test]
 fn claude_code_is_installed_only_when_an_agent_needs_it() {
     let sandbox = Sandbox::new("[agents.codex]\nprovider = \"openai\"\n");
@@ -508,6 +527,48 @@ fn claude_code_is_installed_only_when_an_agent_needs_it() {
         .ok()
         .says("Claude Code — install");
     assert_eq!(sandbox.log(), "");
+}
+
+#[test]
+fn installed_tools_missing_from_path_are_not_installed_again() {
+    let sandbox = Sandbox::new("[agents.claude]\nprovider = \"anthropic\"\n");
+    sandbox.fake("curl", "exit 1");
+    let local_bin = sandbox.path("home/.local/bin");
+    fs::create_dir_all(&local_bin).unwrap();
+    write_script(&local_bin.join("claude"), "exit 0");
+    sandbox
+        .great(&["apply"])
+        .ok()
+        .says("already in place")
+        .says("~/.local/bin holds installed tools but is not on your PATH");
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
+fn entries_great_leaves_alone_are_not_reported_as_in_place() {
+    let sandbox = Sandbox::new("[mcp.a]\ncommand = \"new\"\n");
+    let existing = r#"{"mcpServers": {"a": {"command": "old"}}}"#;
+    fs::write(sandbox.path("project/.mcp.json"), existing).unwrap();
+    sandbox
+        .great(&["apply"])
+        .ok()
+        .says("delete it from .mcp.json")
+        .says("Nothing to change, apart from the warnings above")
+        .never_says("already in place");
+    let after = fs::read_to_string(sandbox.path("project/.mcp.json")).unwrap();
+    assert_eq!(after, existing);
+}
+
+#[test]
+fn misspelled_bridge_settings_stop_every_command() {
+    for config in [
+        "[mcp-bridge]\nallowed_dirs = [\".\"]\n",
+        "[mcp-brigde]\nallowed-dirs = [\".\"]\n",
+    ] {
+        let sandbox = Sandbox::new(config);
+        sandbox.great(&["apply", "--dry-run"]).fails();
+        sandbox.great(&["mcp-bridge"]).fails().says("great.toml");
+    }
 }
 
 // ── Secrets ─────────────────────────────────────────────────────────────
