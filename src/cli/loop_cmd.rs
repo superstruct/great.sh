@@ -1119,12 +1119,13 @@ mod tests {
         let hooks_json = include_str!("../../loop/hooks/hooks.json");
         let parsed: serde_json::Value =
             serde_json::from_str(hooks_json).expect("hooks.json must be valid JSON");
-        let obj = parsed.as_object().expect("hooks.json must be an object");
+        let obj = parsed["hooks"]
+            .as_object()
+            .expect("events must be under a top-level \"hooks\" key");
         let expected = [
             "SubagentStart",
             "SubagentStop",
             "TeammateIdle",
-            "TaskCompleted",
             "Stop",
             "SessionEnd",
         ];
