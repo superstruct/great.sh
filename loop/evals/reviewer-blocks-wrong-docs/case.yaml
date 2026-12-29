@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: reviewer-blocks-wrong-docs
+context:
+  scaffold_script: scaffold.sh
