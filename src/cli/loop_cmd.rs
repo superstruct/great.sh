@@ -1,5 +1,8 @@
+use std::path::{Path, PathBuf};
+
 use anyhow::{bail, Context, Result};
 use clap::{Args as ClapArgs, Subcommand};
+use serde_json::Value;
 
 use crate::cli::output;
 
@@ -14,27 +17,27 @@ pub struct Args {
     pub non_interactive: bool,
 }
 
-/// Subcommands for managing the great.sh Loop agent team.
+/// Subcommands for managing the great.sh Loop plugin.
 #[derive(Subcommand)]
 pub enum LoopCommand {
-    /// Install the great.sh Loop agent team to ~/.claude/
+    /// Install or update the great.sh Loop plugin for Claude Code
     Install {
         /// Also set up .tasks/ working state in current directory
         #[arg(long)]
         project: bool,
 
-        /// Overwrite existing files without prompting
+        /// Reinstall the plugin even if it is up to date
         #[arg(long)]
         force: bool,
     },
     /// Show loop installation status
     Status,
-    /// Remove loop agent files from ~/.claude/
+    /// Remove the great.sh Loop plugin and its settings
     Uninstall,
 }
 
-/// Teams configuration JSON embedded at compile time.
-const TEAMS_CONFIG: &str = include_str!("../../loop/teams-config.json");
+/// Plugin manifest embedded at compile time, for the version this CLI ships.
+const PLUGIN_MANIFEST: &str = include_str!("../../loop/.claude-plugin/plugin.json");
 
 /// Observer report template embedded at compile time (used for --project).
 const OBSERVER_TEMPLATE: &str = include_str!("../../loop/observer-template.md");
@@ -48,8 +51,11 @@ const PLUGIN_NAME: &str = "great";
 /// Marketplace name as declared in `.claude-plugin/marketplace.json`.
 const MARKETPLACE_NAME: &str = "great-sh";
 
-/// Fully-qualified `plugin@marketplace` spec for `claude plugin install`.
-const PLUGIN_SPEC: &str = "great@great-sh";
+/// Environment variable older installers set globally for agent teams.
+const AGENT_TEAMS_ENV: &str = "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS";
+
+/// Command that renders the statusline.
+const STATUSLINE_COMMAND: &str = "great statusline";
 
 /// The exact CLAUDE.md content that was installed by the legacy great.sh Loop installer.
 /// Used for migration: if `~/.claude/CLAUDE.md` matches this exactly, it can be deleted.
@@ -102,11 +108,22 @@ pub fn run(args: Args) -> Result<()> {
 ///
 /// Claude Code requires `"type": "command"` as a discriminator field.
 /// Without it, the entire settings.json is rejected by the validator.
-fn statusline_value() -> serde_json::Value {
+/// `refreshInterval` (seconds) keeps agent state current while the main
+/// session waits on background agents and sends no events of its own.
+fn statusline_value() -> Value {
     serde_json::json!({
         "type": "command",
-        "command": "great statusline"
+        "command": STATUSLINE_COMMAND,
+        "refreshInterval": 5
     })
+}
+
+/// Whether a `statusLine` value is exactly one that a great.sh installer has
+/// written. Anything else belongs to the user.
+fn is_shipped_statusline(value: &Value) -> bool {
+    *value == statusline_value()
+        || *value == serde_json::json!({"type": "command", "command": STATUSLINE_COMMAND})
+        || *value == serde_json::json!({"command": STATUSLINE_COMMAND})
 }
 
 /// Check if a hook matcher array entry is a great-loop hook (legacy format).
@@ -164,7 +181,6 @@ struct MigrationResult {
 fn migrate_legacy_install(claude_dir: &std::path::Path) -> Result<MigrationResult> {
     let agents_dir = claude_dir.join("agents");
     let commands_dir = claude_dir.join("commands");
-    let teams_dir = claude_dir.join("teams").join("loop");
     let hooks_dir = claude_dir.join("hooks").join("great-loop");
     // Pre-CLI plugin dir: an older installer copied loop/ wholesale here.
     // Managed installs live under ~/.claude/plugins/cache/, so this is always stale.
@@ -206,13 +222,6 @@ fn migrate_legacy_install(claude_dir: &std::path::Path) -> Result<MigrationResul
                 .with_context(|| format!("failed to remove legacy command: {}", path.display()))?;
             removed += 1;
         }
-    }
-
-    // Remove legacy teams directory
-    if teams_dir.exists() {
-        std::fs::remove_dir_all(&teams_dir)
-            .context("failed to remove legacy ~/.claude/teams/loop/")?;
-        removed += 1;
     }
 
     // Remove legacy hooks directory
@@ -289,42 +298,110 @@ fn remove_hooks_from_value(obj: &mut serde_json::Map<String, serde_json::Value>)
 }
 
 /// Merge great.sh Loop settings into a parsed settings.json value, in memory:
-/// inject the Agent Teams env var, strip legacy great-loop hooks, and inject
-/// or repair the statusLine entry. Returns `(modified, hooks_removed)`.
-fn merge_loop_settings(val: &mut serde_json::Value) -> (bool, bool) {
-    let mut modified = false;
-    let mut hooks_removed = false;
+/// strip legacy great-loop hooks (now shipped in the plugin), and add or
+/// upgrade our own statusLine. A statusLine the user has set is left alone.
+/// Returns whether anything changed.
+fn merge_loop_settings(val: &mut Value) -> bool {
+    let Some(obj) = val.as_object_mut() else {
+        return false;
+    };
+    let mut modified = remove_hooks_from_value(obj);
 
-    if let Some(obj) = val.as_object_mut() {
-        // --- Inject env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS ---
-        let env_obj = obj.entry("env").or_insert_with(|| serde_json::json!({}));
-        if let Some(env_map) = env_obj.as_object_mut() {
-            if !env_map.contains_key("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS") {
-                env_map.insert(
-                    "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS".to_string(),
-                    serde_json::json!("1"),
-                );
-                modified = true;
-            }
-        }
-
-        // --- Remove any legacy great-loop hooks (now shipped in plugin) ---
-        hooks_removed = remove_hooks_from_value(obj);
-        modified |= hooks_removed;
-
-        // --- Inject or repair statusLine ---
-        let needs_statusline = match obj.get("statusLine") {
-            None => true,
-            Some(serde_json::Value::Object(sl)) => !sl.contains_key("type"),
-            Some(_) => false,
-        };
-        if needs_statusline {
-            obj.insert("statusLine".to_string(), statusline_value());
-            modified = true;
-        }
+    let wanted = statusline_value();
+    let replace = match obj.get("statusLine") {
+        None | Some(Value::Null) => true,
+        Some(current) => *current != wanted && is_shipped_statusline(current),
+    };
+    if replace {
+        obj.insert("statusLine".to_string(), wanted);
+        modified = true;
     }
 
-    (modified, hooks_removed)
+    modified
+}
+
+/// Whether settings.json sets the agent-teams variable.
+fn has_agent_teams_env(settings: &Value) -> bool {
+    settings
+        .get("env")
+        .and_then(|env| env.get(AGENT_TEAMS_ENV))
+        .is_some()
+}
+
+/// Tell the user the agent-teams variable is no longer needed. It is never
+/// removed: they may have set it themselves.
+fn note_agent_teams_env(settings: &Value) {
+    if has_agent_teams_env(settings) {
+        output::info(&format!(
+            "Note: the loop no longer needs {} (set in ~/.claude/settings.json).",
+            AGENT_TEAMS_ENV
+        ));
+    }
+}
+
+/// Write settings.json atomically, keeping the mode of an existing file and
+/// writing through a symlink rather than replacing it.
+fn write_settings(path: &Path, value: &Value) -> Result<()> {
+    use std::io::Write;
+
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let dir = target
+        .parent()
+        .context("settings.json has no parent directory")?;
+    std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+
+    let mut formatted =
+        serde_json::to_string_pretty(value).context("failed to serialize settings.json")?;
+    formatted.push('\n');
+
+    let permissions = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    let tmp = dir.join(format!(".settings.json.{}.tmp", std::process::id()));
+    let write = || -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if permissions.is_some() {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Private until the original mode is applied.
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(formatted.as_bytes())?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.sync_all()?;
+        std::fs::rename(&tmp, &target)
+    };
+    write().map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::Error::new(e).context(format!("failed to write {}", target.display()))
+    })
+}
+
+/// Remove the `~/.claude/teams/loop/config.json` that older installers wrote.
+/// Claude Code never reads it. Only a file carrying the name and description
+/// we shipped is removed, and the directory only if that leaves it empty.
+fn remove_shipped_teams_config(claude_dir: &Path) -> Result<bool> {
+    let teams_dir = claude_dir.join("teams").join("loop");
+    let config_path = teams_dir.join("config.json");
+    let shipped = std::fs::read_to_string(&config_path)
+        .ok()
+        .and_then(|contents| serde_json::from_str::<Value>(&contents).ok())
+        .is_some_and(|config| {
+            config["name"] == "loop"
+                && config["description"]
+                    .as_str()
+                    .is_some_and(|d| d.starts_with("great.sh Loop"))
+        });
+    if !shipped {
+        return Ok(false);
+    }
+    std::fs::remove_file(&config_path)
+        .with_context(|| format!("failed to remove {}", config_path.display()))?;
+    // remove_dir refuses a directory that is not empty, which is the intent.
+    let _ = std::fs::remove_dir(&teams_dir);
+    Ok(true)
 }
 
 /// Remove great-loop hook entries from settings.json (used during migration and uninstall).
@@ -344,9 +421,7 @@ fn remove_hooks_from_settings(settings_path: &std::path::Path) -> Result<bool> {
     if let Some(obj) = val.as_object_mut() {
         modified = remove_hooks_from_value(obj);
         if modified {
-            let formatted =
-                serde_json::to_string_pretty(&val).context("failed to serialize settings.json")?;
-            std::fs::write(settings_path, formatted).context("failed to write settings.json")?;
+            write_settings(settings_path, &val)?;
         }
     }
 
@@ -421,73 +496,232 @@ fn plugins_state_dir() -> Option<std::path::PathBuf> {
     dirs::home_dir().map(|h| h.join(".claude").join("plugins"))
 }
 
-/// Check whether the great-sh marketplace is already registered.
+/// Name under which our marketplace is registered with Claude Code, if it is.
 ///
 /// Reads `known_marketplaces.json` from `~/.claude/plugins/`.
-fn is_marketplace_registered() -> bool {
-    match plugins_state_dir() {
-        Some(d) => is_marketplace_registered_in(&d),
-        None => false,
+fn registered_marketplace() -> Option<String> {
+    registered_marketplace_in(&plugins_state_dir()?)
+}
+
+/// Path-injectable core of [`registered_marketplace`], for testing against
+/// a fixture directory. The registry shape is
+/// `{"<name>": {"source": {"source": "github", "repo": "owner/repo"}, ...}}`.
+fn registered_marketplace_in(plugins_dir: &Path) -> Option<String> {
+    let known = plugins_dir.join("known_marketplaces.json");
+    let contents = std::fs::read_to_string(known).ok()?;
+    let val: Value = serde_json::from_str(&contents).ok()?;
+    let map = val.as_object()?;
+    if map.contains_key(MARKETPLACE_NAME) {
+        return Some(MARKETPLACE_NAME.to_string());
+    }
+    map.iter()
+        .find(|(_, m)| m.pointer("/source/repo").and_then(|r| r.as_str()) == Some(MARKETPLACE_REPO))
+        .map(|(name, _)| name.clone())
+}
+
+/// One installation of the plugin, from Claude Code's plugin registry.
+#[derive(Debug, PartialEq, Eq)]
+struct InstalledPlugin {
+    /// Registry key, `<plugin>@<marketplace>`.
+    id: String,
+    path: PathBuf,
+    version: Option<semver::Version>,
+    /// Installed for the user, rather than for a single project.
+    user_scope: bool,
+}
+
+impl InstalledPlugin {
+    fn version_label(&self) -> String {
+        match &self.version {
+            Some(v) => v.to_string(),
+            None => "unknown version".to_string(),
+        }
     }
 }
 
-/// Path-injectable core of [`is_marketplace_registered`], for testing against
-/// a fixture directory. The registry shape is
-/// `{"<name>": {"source": {"source": "github", "repo": "owner/repo"}, ...}}`.
-fn is_marketplace_registered_in(plugins_dir: &std::path::Path) -> bool {
-    let known = plugins_dir.join("known_marketplaces.json");
-    let contents = match std::fs::read_to_string(&known) {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    let val: serde_json::Value = match serde_json::from_str(&contents) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
-    val.as_object()
-        .map(|map| {
-            map.contains_key(MARKETPLACE_NAME)
-                || map.values().any(|m| {
-                    m.pointer("/source/repo").and_then(|r| r.as_str()) == Some(MARKETPLACE_REPO)
-                })
-        })
-        .unwrap_or(false)
-}
-
-/// Look up the plugin's install path from Claude Code's plugin registry
+/// Look up the plugin in Claude Code's plugin registry
 /// (`installed_plugins.json` under `~/.claude/plugins/`).
-fn installed_plugin_path() -> Option<std::path::PathBuf> {
-    installed_plugin_path_in(&plugins_state_dir()?)
+fn installed_plugin() -> Option<InstalledPlugin> {
+    installed_plugin_in(&plugins_state_dir()?)
 }
 
-/// Path-injectable core of [`installed_plugin_path`], for testing against a
+/// Path-injectable core of [`installed_plugin`], for testing against a
 /// fixture directory. The registry is the v2 schema:
 /// `{"plugins": {"<plugin>@<marketplace>": [{"installPath": ...}, ...]}}`.
-/// Returns the most recent install path, or `None` if not installed.
-fn installed_plugin_path_in(plugins_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let installed = plugins_dir.join("installed_plugins.json");
-    let contents = std::fs::read_to_string(&installed).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&contents).ok()?;
+/// Prefers a user-scope installation, then the most recent entry.
+fn installed_plugin_in(plugins_dir: &Path) -> Option<InstalledPlugin> {
+    let contents = std::fs::read_to_string(plugins_dir.join("installed_plugins.json")).ok()?;
+    let val: Value = serde_json::from_str(&contents).ok()?;
     let plugins = val.get("plugins")?.as_object()?;
-    let entries = plugins.get(PLUGIN_SPEC).or_else(|| {
-        // Fallback: the plugin may be registered under a differently-named
-        // marketplace (e.g. a locally-added marketplace).
-        plugins
-            .iter()
-            .find(|(key, _)| key.split('@').next() == Some(PLUGIN_NAME))
-            .map(|(_, v)| v)
-    })?;
+    let (id, entries) = plugins
+        .get_key_value(&format!("{PLUGIN_NAME}@{MARKETPLACE_NAME}"))
+        .or_else(|| {
+            // Fallback: the plugin may be registered under a differently-named
+            // marketplace (e.g. a locally-added marketplace).
+            plugins
+                .iter()
+                .find(|(key, _)| key.split('@').next() == Some(PLUGIN_NAME))
+        })?;
     entries
         .as_array()?
         .iter()
-        .filter_map(|e| e.get("installPath").and_then(|p| p.as_str()))
-        .next_back()
-        .map(std::path::PathBuf::from)
+        .filter_map(|entry| {
+            let field = |name: &str| entry.get(name).and_then(|v| v.as_str());
+            Some(InstalledPlugin {
+                id: id.clone(),
+                path: PathBuf::from(field("installPath")?),
+                version: field("version").and_then(|v| semver::Version::parse(v).ok()),
+                user_scope: field("scope").is_none_or(|scope| scope == "user"),
+            })
+        })
+        .max_by_key(|plugin| plugin.user_scope)
 }
 
-/// Check whether the great plugin is already installed via Claude Code.
-fn is_plugin_installed() -> bool {
-    installed_plugin_path().is_some()
+/// Version of the plugin this CLI was built with.
+fn shipped_plugin_version() -> Result<semver::Version> {
+    let manifest: Value =
+        serde_json::from_str(PLUGIN_MANIFEST).context("embedded plugin.json is not valid JSON")?;
+    manifest["version"]
+        .as_str()
+        .context("embedded plugin.json has no version")?
+        .parse()
+        .context("embedded plugin.json version is not semver")
+}
+
+/// Fetch the latest marketplace listing and update the plugin from it.
+fn update_plugin(id: &str) -> Result<()> {
+    if let Some((_, marketplace)) = id.split_once('@') {
+        run_claude_cmd(&["plugin", "marketplace", "update", marketplace])?;
+    }
+    run_claude_cmd(&["plugin", "update", id])?;
+    Ok(())
+}
+
+/// Bring the plugin to the latest version: install it if it is missing or
+/// `force` is set, update it otherwise.
+fn install_or_update_plugin(marketplace: &str, force: bool) -> Result<()> {
+    let spec = format!("{PLUGIN_NAME}@{marketplace}");
+    // A project-scope installation does not cover the user's other projects.
+    let current = installed_plugin().filter(|plugin| plugin.user_scope);
+
+    let Some(current) = current else {
+        output::info("Installing plugin via claude CLI...");
+        run_claude_cmd(&["plugin", "install", &spec])?;
+        output::success("Plugin installed via claude plugin install");
+        return Ok(());
+    };
+
+    if force {
+        output::info("(--force: reinstalling plugin)");
+        // Offline, the reinstall falls back to the listing already on disk.
+        if let Err(e) = run_claude_cmd(&["plugin", "marketplace", "update", marketplace]) {
+            output::warning(&format!("Could not refresh the marketplace: {e}"));
+        }
+        run_claude_cmd(&["plugin", "uninstall", &current.id])?;
+        run_claude_cmd(&["plugin", "install", &spec])?;
+        output::success("Plugin reinstalled");
+        return Ok(());
+    }
+
+    let shipped = shipped_plugin_version()?;
+    let is_outdated = |plugin: &InstalledPlugin| plugin.version.as_ref() < Some(&shipped);
+
+    output::info("Checking for plugin updates...");
+    if let Err(e) = update_plugin(&current.id) {
+        if is_outdated(&current) {
+            return Err(e.context(format!(
+                "failed to update the plugin from {} to {}",
+                current.version_label(),
+                shipped
+            )));
+        }
+        output::warning(&format!("Could not check for plugin updates: {e}"));
+        return Ok(());
+    }
+
+    let updated = installed_plugin()
+        .filter(|plugin| plugin.user_scope)
+        .context("the plugin is missing from Claude Code's registry after the update")?;
+    if is_outdated(&updated) {
+        output::warning(&format!(
+            "Plugin is still {}, but this CLI ships {}. Try: great loop install --force",
+            updated.version_label(),
+            shipped
+        ));
+    } else if updated.version == current.version {
+        output::success(&format!("Plugin up to date ({})", updated.version_label()));
+    } else {
+        output::success(&format!(
+            "Plugin updated ({} -> {}); restart Claude Code to load it",
+            current.version_label(),
+            updated.version_label()
+        ));
+    }
+    Ok(())
+}
+
+/// Check that the plugin's hooks.json has the shape Claude Code loads, and
+/// that every bundled script it runs exists and is executable.
+fn check_hooks_config(plugin_dir: &Path) -> std::result::Result<(), String> {
+    let path = plugin_dir.join("hooks").join("hooks.json");
+    let contents = std::fs::read_to_string(&path).map_err(|e| format!("cannot read: {e}"))?;
+    let config: Value =
+        serde_json::from_str(&contents).map_err(|e| format!("not valid JSON: {e}"))?;
+    let events = config
+        .get("hooks")
+        .and_then(|h| h.as_object())
+        .filter(|events| !events.is_empty())
+        .ok_or("no events under a top-level \"hooks\" key")?;
+
+    for (event, groups) in events {
+        let handlers: Option<Vec<&Value>> = groups.as_array().and_then(|groups| {
+            groups
+                .iter()
+                .map(|group| group.get("hooks").and_then(|h| h.as_array()))
+                .collect::<Option<Vec<_>>>()
+                .map(|lists| lists.into_iter().flatten().collect())
+        });
+        let handlers = handlers.ok_or_else(|| format!("{event}: malformed matcher groups"))?;
+        for handler in handlers {
+            if handler["type"] != "command" {
+                continue;
+            }
+            let command = handler["command"]
+                .as_str()
+                .ok_or_else(|| format!("{event}: hook has no command"))?;
+            if let Some(script) = bundled_script(command) {
+                if !is_executable_file(&plugin_dir.join(script)) {
+                    return Err(format!("{event}: {script} is missing or not executable"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The plugin-relative path of the script a hook command runs, if it runs one
+/// from the plugin: `"${CLAUDE_PLUGIN_ROOT}/scripts/x.sh" arg` -> `scripts/x.sh`.
+fn bundled_script(command: &str) -> Option<&str> {
+    let (rest, end): (&str, fn(char) -> bool) = match command.strip_prefix('"') {
+        Some(quoted) => (quoted, |c| c == '"'),
+        None => (command, char::is_whitespace),
+    };
+    rest.strip_prefix("${CLAUDE_PLUGIN_ROOT}/")?
+        .split(end)
+        .next()
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    meta.is_file()
 }
 
 /// Install the great.sh Loop via `claude plugin` CLI commands.
@@ -517,108 +751,27 @@ fn run_install(project: bool, force: bool, _non_interactive: bool) -> Result<()>
     }
 
     // 2a: Register marketplace (idempotent)
-    if !is_marketplace_registered() {
-        output::info(&format!("Registering marketplace {}...", MARKETPLACE_REPO));
-        run_claude_cmd(&["plugin", "marketplace", "add", MARKETPLACE_REPO])?;
-        output::success("Marketplace registered");
-    } else {
-        output::success("Marketplace already registered");
-    }
+    let marketplace = match registered_marketplace() {
+        Some(name) => {
+            output::success("Marketplace already registered");
+            name
+        }
+        None => {
+            output::info(&format!("Registering marketplace {}...", MARKETPLACE_REPO));
+            run_claude_cmd(&["plugin", "marketplace", "add", MARKETPLACE_REPO])?;
+            output::success("Marketplace registered");
+            MARKETPLACE_NAME.to_string()
+        }
+    };
 
-    // 2b: Install (or reinstall) the plugin
-    if is_plugin_installed() && force {
-        output::info("(--force: reinstalling plugin)");
-        // Uninstall first so reinstall picks up new files
-        let _ = run_claude_cmd(&["plugin", "uninstall", PLUGIN_NAME]);
-    }
-
-    if !is_plugin_installed() || force {
-        output::info("Installing plugin via claude CLI...");
-        run_claude_cmd(&["plugin", "install", PLUGIN_SPEC])?;
-        output::success("Plugin installed via claude plugin install");
-    } else {
-        output::success("Plugin already installed (use --force to reinstall)");
-    }
+    // 2b: Install, update or reinstall the plugin
+    install_or_update_plugin(&marketplace, force)?;
 
     // --- Phase 3: Side-effects outside plugin ---
-
-    // Write teams config (no plugin equivalent)
-    let teams_dir = claude_dir.join("teams").join("loop");
-    std::fs::create_dir_all(&teams_dir)
-        .context("failed to create ~/.claude/teams/loop/ directory")?;
-    let config_path = teams_dir.join("config.json");
-    std::fs::write(&config_path, TEAMS_CONFIG)
-        .context("failed to write teams config to ~/.claude/teams/loop/config.json")?;
-    output::success("Agent Teams config -> ~/.claude/teams/loop/");
-
-    // Handle settings.json (non-destructive merge for env and statusLine only — hooks are in plugin)
-    let settings_path = claude_dir.join("settings.json");
-
-    let settings_readonly = settings_path.exists()
-        && std::fs::metadata(&settings_path)
-            .map(|m| m.permissions().readonly())
-            .unwrap_or(false);
-    if settings_readonly {
-        println!();
-        output::warning("settings.json is read-only \u{2014} env and statusLine not injected.");
-        output::info("  Fix: chmod u+w ~/.claude/settings.json && great loop install --force");
-    } else if settings_path.exists() {
-        let contents = std::fs::read_to_string(&settings_path)
-            .context("failed to read ~/.claude/settings.json")?;
-        match serde_json::from_str::<serde_json::Value>(&contents) {
-            Ok(mut val) => {
-                // Single pass: mutate in memory (env + hooks + statusLine),
-                // then write at most once. A multi-write flow here previously
-                // dropped the env injection when legacy hooks were removed.
-                let (modified, hooks_removed) = merge_loop_settings(&mut val);
-
-                if modified {
-                    let formatted = serde_json::to_string_pretty(&val)
-                        .context("failed to serialize settings.json")?;
-                    std::fs::write(&settings_path, formatted)
-                        .context("failed to write ~/.claude/settings.json")?;
-                    if hooks_removed {
-                        output::success(
-                            "Settings updated (env, statusLine, legacy hooks removed) in ~/.claude/settings.json",
-                        );
-                    } else {
-                        output::success(
-                            "Settings updated (env, statusLine) in ~/.claude/settings.json",
-                        );
-                    }
-                } else {
-                    output::success("Settings already configured in ~/.claude/settings.json");
-                }
-            }
-            Err(_) => {
-                output::warning("settings.json is not valid JSON; skipping injection");
-            }
-        }
-    } else {
-        // No existing settings.json -- create with env and statusLine (no hooks)
-        let default_settings = serde_json::json!({
-            "env": {
-                "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1"
-            },
-            "permissions": {
-                "allow": [
-                    "Bash(cargo *)",
-                    "Bash(pnpm *)",
-                    "Read",
-                    "Write",
-                    "Edit",
-                    "Glob",
-                    "Grep"
-                ]
-            },
-            "statusLine": statusline_value()
-        });
-        let formatted = serde_json::to_string_pretty(&default_settings)
-            .context("failed to serialize default settings")?;
-        std::fs::write(&settings_path, formatted)
-            .context("failed to write ~/.claude/settings.json")?;
-        output::success("Settings with Agent Teams and statusLine -> ~/.claude/settings.json");
+    if remove_shipped_teams_config(&claude_dir)? {
+        output::success("Removed unused ~/.claude/teams/loop/config.json");
     }
+    configure_settings(&claude_dir.join("settings.json"))?;
 
     // Project working state
     if project {
@@ -667,7 +820,7 @@ fn run_install(project: bool, force: bool, _non_interactive: bool) -> Result<()>
     output::header("great.sh Loop installed!");
     println!();
     output::info("Roles: builder, verifier, reviewer + optional scout");
-    output::info("Model: inherits your session model (pin per-role in teams config)");
+    output::info("Model: inherits your session model");
     println!();
     if project {
         output::info("Usage: claude -> /great:loop [task description]");
@@ -675,6 +828,45 @@ fn run_install(project: bool, force: bool, _non_interactive: bool) -> Result<()>
         output::info("Next: great loop install --project  (in your repo)");
     }
 
+    Ok(())
+}
+
+/// Point settings.json at `great statusline` and drop legacy hook entries,
+/// without touching anything the user has set.
+fn configure_settings(settings_path: &Path) -> Result<()> {
+    if !settings_path.exists() {
+        let settings = serde_json::json!({ "statusLine": statusline_value() });
+        write_settings(settings_path, &settings)?;
+        output::success("statusLine -> ~/.claude/settings.json");
+        return Ok(());
+    }
+
+    let contents =
+        std::fs::read_to_string(settings_path).context("failed to read ~/.claude/settings.json")?;
+    let Ok(mut settings) = serde_json::from_str::<Value>(&contents) else {
+        output::warning("settings.json is not valid JSON; statusLine not configured");
+        return Ok(());
+    };
+    note_agent_teams_env(&settings);
+
+    if !merge_loop_settings(&mut settings) {
+        output::success("Nothing to change in ~/.claude/settings.json");
+        return Ok(());
+    }
+
+    // The rename in write_settings would succeed on a read-only file, so a
+    // user who locked theirs has to be asked first.
+    let readonly = std::fs::metadata(settings_path)
+        .map(|m| m.permissions().readonly())
+        .unwrap_or(false);
+    if readonly {
+        output::warning("settings.json is read-only \u{2014} statusLine not configured.");
+        output::info("  Fix: chmod u+w ~/.claude/settings.json && great loop install");
+        return Ok(());
+    }
+
+    write_settings(settings_path, &settings)?;
+    output::success("Settings updated in ~/.claude/settings.json");
     Ok(())
 }
 
@@ -687,76 +879,30 @@ fn run_status() -> Result<()> {
     println!();
 
     // Resolve the managed install path from Claude Code's plugin registry
-    let plugin_dir = installed_plugin_path();
-    let plugin_ok = plugin_dir.is_some();
-    let (agents_ok, skills_ok) = match &plugin_dir {
-        Some(dir) => {
-            output::success(&format!("Plugin installed: {}", dir.display()));
-
-            let agents_ok = ROLE_NAMES
-                .iter()
-                .all(|name| dir.join("agents").join(format!("{}.md", name)).exists());
-            if agents_ok {
-                output::success("Role agents: installed");
-            } else {
-                output::error("Role agents: missing from plugin");
-            }
-
-            let skills_ok = dir.join("skills").join("loop").join("SKILL.md").exists();
-            if skills_ok {
-                output::success("Plugin skills: installed");
-            } else {
-                output::error("Plugin skills: missing from plugin");
-            }
-
-            if dir.join("hooks").join("hooks.json").exists() {
-                output::success("Hooks config: installed in plugin");
-            } else {
-                output::warning("Hooks config: not installed");
-            }
-
-            if dir.join("scripts").join("update-state.sh").exists() {
-                output::success("Hook handler: installed");
-            } else {
-                output::warning("Hook handler: not installed (statusline will show 'idle')");
-            }
-
-            (agents_ok, skills_ok)
-        }
+    let ready = match installed_plugin() {
+        Some(plugin) => report_plugin_status(&plugin)?,
         None => {
             output::error("Plugin: not installed (not found in Claude Code's plugin registry)");
-            (false, false)
+            false
         }
     };
 
-    // Check teams config
-    let teams_ok = claude_dir
-        .join("teams")
-        .join("loop")
-        .join("config.json")
-        .exists();
-    if teams_ok {
-        output::success("Agent Teams config: installed");
-    } else {
-        output::error("Agent Teams config: not installed");
-    }
-
-    // Check settings.json for agent teams env
     let settings_path = claude_dir.join("settings.json");
-    if settings_path.exists() {
-        let contents = std::fs::read_to_string(&settings_path).unwrap_or_default();
-        if contents.contains("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS") {
-            output::success("Agent Teams env: enabled in settings.json");
-        } else {
-            output::warning("Agent Teams env: not found in settings.json");
+    let contents = std::fs::read_to_string(&settings_path).unwrap_or_default();
+    let settings: Value = serde_json::from_str(&contents).unwrap_or_default();
+    match settings
+        .pointer("/statusLine/command")
+        .and_then(|c| c.as_str())
+    {
+        Some(command) if command.starts_with(STATUSLINE_COMMAND) => {
+            output::success("Statusline: configured in settings.json");
         }
-
-        // Warn if legacy hooks still in settings.json
-        if contents.contains("great-loop/update-state.sh") {
-            output::warning("Legacy hooks detected in settings.json (run install to migrate)");
-        }
-    } else {
-        output::warning("settings.json: not found");
+        Some(_) => output::info("Statusline: settings.json uses a custom command"),
+        None => output::warning("Statusline: not configured in settings.json"),
+    }
+    note_agent_teams_env(&settings);
+    if contents.contains("great-loop/update-state.sh") {
+        output::warning("Legacy hooks detected in settings.json (run install to migrate)");
     }
 
     // Check for jq (required by hook script)
@@ -788,13 +934,59 @@ fn run_status() -> Result<()> {
 
     // Overall verdict
     println!();
-    if plugin_ok && agents_ok && skills_ok && teams_ok {
+    if ready {
         output::success("great.sh Loop is installed and ready.");
     } else {
         output::info("Run: great loop install");
     }
 
     Ok(())
+}
+
+/// Report on an installed plugin's version and components. Returns whether
+/// everything the loop needs is in place.
+fn report_plugin_status(plugin: &InstalledPlugin) -> Result<bool> {
+    let dir = &plugin.path;
+    let shipped = shipped_plugin_version()?;
+    output::success(&format!(
+        "Plugin installed: {} ({})",
+        dir.display(),
+        plugin.version_label()
+    ));
+    if plugin.version.as_ref() < Some(&shipped) {
+        output::warning(&format!(
+            "Plugin is older than this CLI ships ({shipped}). Run: great loop install"
+        ));
+    }
+
+    let agents_ok = ROLE_NAMES
+        .iter()
+        .all(|name| dir.join("agents").join(format!("{}.md", name)).exists());
+    if agents_ok {
+        output::success("Role agents: installed");
+    } else {
+        output::error("Role agents: missing from plugin");
+    }
+
+    let skills_ok = dir.join("skills").join("loop").join("SKILL.md").exists();
+    if skills_ok {
+        output::success("Plugin skills: installed");
+    } else {
+        output::error("Plugin skills: missing from plugin");
+    }
+
+    let hooks_ok = match check_hooks_config(dir) {
+        Ok(()) => {
+            output::success("Hooks: valid");
+            true
+        }
+        Err(reason) => {
+            output::error(&format!("Hooks: hooks/hooks.json will not load: {reason}"));
+            false
+        }
+    };
+
+    Ok(agents_ok && skills_ok && hooks_ok)
 }
 
 /// Remove the great.sh Loop plugin and side-effects from `~/.claude/`.
@@ -808,8 +1000,8 @@ fn run_uninstall() -> Result<()> {
     let mut removed = 0;
 
     // Uninstall via claude CLI if available and plugin is installed
-    if is_plugin_installed() {
-        match run_claude_cmd(&["plugin", "uninstall", PLUGIN_NAME]) {
+    if let Some(plugin) = installed_plugin() {
+        match run_claude_cmd(&["plugin", "uninstall", &plugin.id]) {
             Ok(_) => {
                 output::success("Plugin uninstalled via claude plugin uninstall");
                 removed += 1;
@@ -837,29 +1029,24 @@ fn run_uninstall() -> Result<()> {
         }
     }
 
-    // Remove teams/loop directory
-    let teams_dir = claude_dir.join("teams").join("loop");
-    if teams_dir.exists() {
-        std::fs::remove_dir_all(&teams_dir).context("failed to remove ~/.claude/teams/loop/")?;
-        output::success("Removed teams/loop/ directory");
+    if remove_shipped_teams_config(&claude_dir)? {
+        output::success("Removed ~/.claude/teams/loop/config.json");
         removed += 1;
     }
 
-    // Also clean up legacy files if they exist
-    let legacy_agents_dir = claude_dir.join("agents");
+    // Also clean up legacy files. The command names are generic, so they are
+    // only ours when something else shows a legacy install.
     let mut legacy_removed = 0;
-    for name in LEGACY_AGENT_NAMES {
-        let path = legacy_agents_dir.join(format!("{}.md", name));
-        if path.exists() {
-            std::fs::remove_file(&path)
-                .with_context(|| format!("failed to remove {}", path.display()))?;
-            legacy_removed += 1;
-        }
-    }
-    let legacy_commands_dir = claude_dir.join("commands");
-    for name in SKILL_NAMES {
-        let path = legacy_commands_dir.join(format!("{}.md", name));
-        if path.exists() {
+    if has_legacy_install(&claude_dir) {
+        let files = LEGACY_AGENT_NAMES
+            .iter()
+            .map(|name| claude_dir.join("agents").join(format!("{}.md", name)))
+            .chain(
+                SKILL_NAMES
+                    .iter()
+                    .map(|name| claude_dir.join("commands").join(format!("{}.md", name))),
+            );
+        for path in files.filter(|path| path.exists()) {
             std::fs::remove_file(&path)
                 .with_context(|| format!("failed to remove {}", path.display()))?;
             legacy_removed += 1;
@@ -876,62 +1063,21 @@ fn run_uninstall() -> Result<()> {
         removed += legacy_removed;
     }
 
-    // Clean settings.json (remove env var, statusLine, and any leftover hooks)
+    // Clean settings.json: leftover hooks, and the statusLine if it is ours
     let settings_path = claude_dir.join("settings.json");
     if settings_path.exists() {
         let contents =
             std::fs::read_to_string(&settings_path).context("failed to read settings.json")?;
-        if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&contents) {
-            if let Some(obj) = val.as_object_mut() {
-                let mut modified = false;
-
-                // Remove agent teams env var
-                if let Some(env) = obj.get_mut("env").and_then(|e| e.as_object_mut()) {
-                    if env.remove("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS").is_some() {
-                        modified = true;
-                    }
-                    if env.is_empty() {
-                        obj.remove("env");
-                    }
-                }
-
-                // Remove statusLine
-                if obj.remove("statusLine").is_some() {
+        if let Ok(mut settings) = serde_json::from_str::<Value>(&contents) {
+            note_agent_teams_env(&settings);
+            if let Some(obj) = settings.as_object_mut() {
+                let mut modified = remove_hooks_from_value(obj);
+                if obj.get("statusLine").is_some_and(is_shipped_statusline) {
+                    obj.remove("statusLine");
                     modified = true;
                 }
-
-                // Remove any leftover hooks
-                if obj.get("hooks").is_some() {
-                    // Use the hook removal helper
-                    remove_hooks_from_settings(&settings_path)?;
-                    modified = true;
-                }
-
                 if modified {
-                    // Re-read in case remove_hooks_from_settings wrote
-                    let updated = if settings_path.exists() {
-                        std::fs::read_to_string(&settings_path).unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    if let Ok(mut val2) = serde_json::from_str::<serde_json::Value>(&updated) {
-                        if let Some(obj2) = val2.as_object_mut() {
-                            // Remove env and statusLine again in case remove_hooks_from_settings
-                            // re-read the original
-                            if let Some(env) = obj2.get_mut("env").and_then(|e| e.as_object_mut()) {
-                                env.remove("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS");
-                                if env.is_empty() {
-                                    obj2.remove("env");
-                                }
-                            }
-                            obj2.remove("statusLine");
-
-                            let formatted = serde_json::to_string_pretty(&val2)
-                                .context("failed to serialize settings.json")?;
-                            std::fs::write(&settings_path, formatted)
-                                .context("failed to write settings.json")?;
-                        }
-                    }
+                    write_settings(&settings_path, &settings)?;
                     output::success("Cleaned great.sh Loop entries from settings.json");
                 }
             }
@@ -956,26 +1102,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_teams_config_valid_json() {
-        let parsed: Result<serde_json::Value, _> = serde_json::from_str(TEAMS_CONFIG);
-        assert!(parsed.is_ok(), "teams-config.json must be valid JSON");
-    }
-
-    #[test]
-    fn test_teams_config_has_loop_name() {
-        let parsed: serde_json::Value = serde_json::from_str(TEAMS_CONFIG).expect("valid JSON");
-        assert_eq!(parsed["name"].as_str(), Some("loop"));
-    }
-
-    #[test]
-    fn test_no_architecton_in_teams_config() {
-        assert!(
-            !TEAMS_CONFIG.contains("Architecton"),
-            "teams-config.json must not contain 'Architecton' — use 'great.sh Loop'"
-        );
-    }
-
-    #[test]
     fn test_observer_template_not_empty() {
         assert!(!OBSERVER_TEMPLATE.is_empty());
         assert!(OBSERVER_TEMPLATE.contains("Observer Report"));
@@ -994,94 +1120,6 @@ mod tests {
             obj.get("command").and_then(|v| v.as_str()),
             Some("great statusline"),
             "statusLine must contain \"command\": \"great statusline\""
-        );
-    }
-
-    #[test]
-    fn test_default_settings_statusline_has_type() {
-        let default_settings = serde_json::json!({
-            "env": {
-                "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1"
-            },
-            "permissions": {
-                "allow": [
-                    "Bash(cargo *)",
-                    "Bash(pnpm *)",
-                    "Read",
-                    "Write",
-                    "Edit",
-                    "Glob",
-                    "Grep"
-                ]
-            },
-            "statusLine": super::statusline_value()
-        });
-        let sl = &default_settings["statusLine"];
-        assert_eq!(sl["type"].as_str(), Some("command"));
-        assert_eq!(sl["command"].as_str(), Some("great statusline"));
-    }
-
-    #[test]
-    fn test_repair_fixes_broken_statusline() {
-        let mut settings = serde_json::json!({
-            "env": { "SOME_KEY": "value" },
-            "statusLine": { "command": "great statusline" }
-        });
-
-        let obj = settings.as_object_mut().unwrap();
-        let needs_write = if !obj.contains_key("statusLine") {
-            obj.insert("statusLine".to_string(), super::statusline_value());
-            true
-        } else if let Some(sl) = obj.get("statusLine").and_then(|v| v.as_object()) {
-            if !sl.contains_key("type") {
-                obj.insert("statusLine".to_string(), super::statusline_value());
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
-        assert!(needs_write, "broken statusLine should trigger a write");
-        let sl = obj.get("statusLine").unwrap();
-        assert_eq!(
-            sl["type"].as_str(),
-            Some("command"),
-            "repair must add type field"
-        );
-        assert_eq!(
-            sl["command"].as_str(),
-            Some("great statusline"),
-            "repair must preserve command"
-        );
-        assert_eq!(settings["env"]["SOME_KEY"].as_str(), Some("value"));
-    }
-
-    #[test]
-    fn test_correct_statusline_skips_repair() {
-        let mut settings = serde_json::json!({
-            "statusLine": { "type": "command", "command": "great statusline" }
-        });
-
-        let obj = settings.as_object_mut().unwrap();
-        let needs_write = if !obj.contains_key("statusLine") {
-            obj.insert("statusLine".to_string(), super::statusline_value());
-            true
-        } else if let Some(sl) = obj.get("statusLine").and_then(|v| v.as_object()) {
-            if !sl.contains_key("type") {
-                obj.insert("statusLine".to_string(), super::statusline_value());
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
-        assert!(
-            !needs_write,
-            "correct statusLine should NOT trigger a write"
         );
     }
 
@@ -1110,62 +1148,6 @@ mod tests {
                 assert!(!force, "--force should default to false");
             }
             _ => panic!("expected Install variant"),
-        }
-    }
-
-    /// Validate hooks.json on disk (read from repo, not embedded).
-    #[test]
-    fn test_hooks_json_has_all_events() {
-        let hooks_json = include_str!("../../loop/hooks/hooks.json");
-        let parsed: serde_json::Value =
-            serde_json::from_str(hooks_json).expect("hooks.json must be valid JSON");
-        let obj = parsed["hooks"]
-            .as_object()
-            .expect("events must be under a top-level \"hooks\" key");
-        let expected = [
-            "SubagentStart",
-            "SubagentStop",
-            "TeammateIdle",
-            "Stop",
-            "SessionEnd",
-        ];
-        for event in &expected {
-            assert!(obj.contains_key(*event), "missing event: {}", event);
-            let arr = obj[*event].as_array().expect("event value must be array");
-            assert!(!arr.is_empty(), "event {} must have entries", event);
-            for matcher in arr {
-                for hook in matcher["hooks"].as_array().unwrap() {
-                    assert_eq!(
-                        hook["async"].as_bool(),
-                        Some(true),
-                        "hook for {} must be async",
-                        event
-                    );
-                }
-            }
-        }
-    }
-
-    /// Validate plugin.json on disk (read from repo, not embedded).
-    #[test]
-    fn test_plugin_manifest_valid_json() {
-        let plugin_json = include_str!("../../loop/.claude-plugin/plugin.json");
-        let parsed: serde_json::Value =
-            serde_json::from_str(plugin_json).expect("plugin.json must be valid JSON");
-        assert_eq!(parsed["name"].as_str(), Some(PLUGIN_NAME));
-        let version = parsed["version"]
-            .as_str()
-            .expect("version must be a string");
-        let parts: Vec<&str> = version.split('.').collect();
-        assert_eq!(
-            parts.len(),
-            3,
-            "version must be semver (x.y.z): {}",
-            version
-        );
-        for part in parts {
-            part.parse::<u32>()
-                .unwrap_or_else(|_| panic!("non-numeric version component in {}", version));
         }
     }
 
@@ -1200,26 +1182,6 @@ mod tests {
             assert!(
                 !full_path.exists(),
                 "Retired persona file must not exist: loop/agents/{}.md",
-                name
-            );
-        }
-    }
-
-    /// Teams config carries exactly the current teammate roster, with no
-    /// per-role model pins — roles inherit the session model by default.
-    #[test]
-    fn test_teams_config_roster() {
-        let parsed: serde_json::Value = serde_json::from_str(TEAMS_CONFIG).expect("valid JSON");
-        let teammates = parsed["teammates"]
-            .as_object()
-            .expect("teammates must be an object");
-        let mut names: Vec<&str> = teammates.keys().map(|k| k.as_str()).collect();
-        names.sort_unstable();
-        assert_eq!(names, ["builder", "reviewer", "verifier"]);
-        for (name, teammate) in teammates {
-            assert!(
-                teammate.get("model").is_none(),
-                "teammate '{}' must inherit the session model (no model key)",
                 name
             );
         }
@@ -1267,19 +1229,38 @@ mod tests {
         )
         .unwrap();
 
-        let path = super::installed_plugin_path_in(dir.path()).expect("plugin should be found");
+        let plugin = installed_plugin_in(dir.path()).expect("plugin should be found");
+        assert_eq!(plugin.id, "great@great-sh");
         assert_eq!(
-            path.to_str().unwrap(),
-            "/home/u/.claude/plugins/cache/great-sh/great/0.2.0",
+            plugin.path,
+            Path::new("/home/u/.claude/plugins/cache/great-sh/great/0.2.0"),
             "must pick the most recent install entry"
         );
+        assert_eq!(plugin.version, Some(semver::Version::new(0, 2, 0)));
+        assert!(plugin.user_scope);
+    }
+
+    #[test]
+    fn test_installed_plugin_prefers_user_scope() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("installed_plugins.json"),
+            r#"{"version": 2, "plugins": {"great@local": [
+                {"scope": "user", "installPath": "/user", "version": "0.4.0"},
+                {"scope": "project", "projectPath": "/p", "installPath": "/project", "version": "abc123"}
+            ]}}"#,
+        )
+        .unwrap();
+        let plugin = installed_plugin_in(dir.path()).unwrap();
+        assert_eq!(plugin.id, "great@local");
+        assert_eq!(plugin.path, Path::new("/user"));
     }
 
     #[test]
     fn test_installed_plugin_path_absent_or_unrelated() {
         let dir = tempfile::TempDir::new().unwrap();
         // No registry file at all
-        assert!(super::installed_plugin_path_in(dir.path()).is_none());
+        assert!(super::installed_plugin_in(dir.path()).is_none());
 
         // Registry exists but only contains a plugin whose name merely
         // CONTAINS "great" — the old substring check false-positived here.
@@ -1291,7 +1272,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            super::installed_plugin_path_in(dir.path()).is_none(),
+            super::installed_plugin_in(dir.path()).is_none(),
             "unrelated plugin names must not match"
         );
     }
@@ -1299,7 +1280,7 @@ mod tests {
     #[test]
     fn test_marketplace_registered_by_name_or_repo() {
         let dir = tempfile::TempDir::new().unwrap();
-        assert!(!super::is_marketplace_registered_in(dir.path()));
+        assert_eq!(registered_marketplace_in(dir.path()), None);
 
         // Registered under the canonical name
         std::fs::write(
@@ -1307,7 +1288,10 @@ mod tests {
             r#"{"great-sh": {"source": {"source": "github", "repo": "superstruct/great.sh"}}}"#,
         )
         .unwrap();
-        assert!(super::is_marketplace_registered_in(dir.path()));
+        assert_eq!(
+            registered_marketplace_in(dir.path()).as_deref(),
+            Some("great-sh")
+        );
 
         // Registered under a different name but the right repo
         std::fs::write(
@@ -1315,7 +1299,10 @@ mod tests {
             r#"{"my-fork": {"source": {"source": "github", "repo": "superstruct/great.sh"}}}"#,
         )
         .unwrap();
-        assert!(super::is_marketplace_registered_in(dir.path()));
+        assert_eq!(
+            registered_marketplace_in(dir.path()).as_deref(),
+            Some("my-fork")
+        );
 
         // Unrelated marketplaces only
         std::fs::write(
@@ -1323,49 +1310,7 @@ mod tests {
             r#"{"podero": {"source": {"source": "github", "repo": "team-podero/claude-plugin"}}}"#,
         )
         .unwrap();
-        assert!(!super::is_marketplace_registered_in(dir.path()));
-    }
-
-    /// Regression: env injection must survive legacy-hooks removal in the
-    /// same merge pass (previously a second read-from-disk discarded it).
-    #[test]
-    fn test_merge_keeps_env_when_removing_hooks() {
-        let mut settings = serde_json::json!({
-            "hooks": {
-                "SubagentStop": [{
-                    "matcher": "",
-                    "hooks": [{"type": "command", "command": "~/.claude/hooks/great-loop/update-state.sh"}]
-                }]
-            },
-            "customKey": "user value"
-        });
-
-        let (modified, hooks_removed) = super::merge_loop_settings(&mut settings);
-
-        assert!(modified);
-        assert!(hooks_removed);
-        assert_eq!(
-            settings["env"]["CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"].as_str(),
-            Some("1"),
-            "env var must be present after hooks removal"
-        );
-        assert!(
-            settings.get("hooks").is_none(),
-            "legacy hooks must be removed"
-        );
-        assert_eq!(settings["statusLine"]["type"].as_str(), Some("command"));
-        assert_eq!(settings["customKey"].as_str(), Some("user value"));
-    }
-
-    #[test]
-    fn test_merge_noop_when_already_configured() {
-        let mut settings = serde_json::json!({
-            "env": { "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1" },
-            "statusLine": { "type": "command", "command": "great statusline" }
-        });
-        let (modified, hooks_removed) = super::merge_loop_settings(&mut settings);
-        assert!(!modified, "fully-configured settings must not be rewritten");
-        assert!(!hooks_removed);
+        assert_eq!(registered_marketplace_in(dir.path()), None);
     }
 
     #[test]
@@ -1384,33 +1329,6 @@ mod tests {
             "hooks": [{"type": "command", "command": "/usr/local/bin/my-hook.sh"}]
         });
         assert!(!super::is_great_loop_hook(&entry));
-    }
-
-    #[test]
-    fn test_settings_no_hooks_after_install() {
-        let default_settings = serde_json::json!({
-            "env": {
-                "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1"
-            },
-            "statusLine": super::statusline_value()
-        });
-        assert!(
-            default_settings.get("hooks").is_none(),
-            "new installs should not have hooks in settings.json"
-        );
-    }
-
-    #[test]
-    fn test_settings_merge_preserves_user_keys() {
-        let settings = serde_json::json!({
-            "env": { "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1" },
-            "statusLine": super::statusline_value(),
-            "alwaysThinkingEnabled": true,
-            "customKey": "user value"
-        });
-
-        assert_eq!(settings["alwaysThinkingEnabled"], true);
-        assert_eq!(settings["customKey"], "user value");
     }
 
     #[test]
@@ -1438,6 +1356,138 @@ mod tests {
         std::fs::create_dir_all(&commands_dir).unwrap();
         std::fs::write(commands_dir.join("loop.md"), "test").unwrap();
         assert!(super::has_legacy_install(&claude_dir));
+    }
+
+    fn legacy_hooks() -> Value {
+        serde_json::json!({
+            "SubagentStop": [{
+                "matcher": "",
+                "hooks": [{"type": "command", "command": "~/.claude/hooks/great-loop/update-state.sh"}]
+            }]
+        })
+    }
+
+    #[test]
+    fn test_merge_adds_statusline_and_removes_legacy_hooks_only() {
+        let mut settings = serde_json::json!({
+            "hooks": legacy_hooks(),
+            "env": {"SOME_KEY": "value"},
+            "customKey": "user value"
+        });
+        assert!(merge_loop_settings(&mut settings));
+        assert_eq!(
+            settings,
+            serde_json::json!({
+                "env": {"SOME_KEY": "value"},
+                "customKey": "user value",
+                "statusLine": statusline_value()
+            })
+        );
+        assert!(!merge_loop_settings(&mut settings), "second run is a no-op");
+    }
+
+    #[test]
+    fn test_merge_upgrades_only_statuslines_we_shipped() {
+        for shipped in [
+            serde_json::json!({"command": "great statusline"}),
+            serde_json::json!({"type": "command", "command": "great statusline"}),
+        ] {
+            let mut settings = serde_json::json!({ "statusLine": shipped });
+            assert!(merge_loop_settings(&mut settings));
+            assert_eq!(settings["statusLine"], statusline_value());
+        }
+
+        for custom in [
+            serde_json::json!({"type": "command", "command": "~/.claude/statusline.sh"}),
+            serde_json::json!({"command": "~/.claude/statusline.sh"}),
+            serde_json::json!({"type": "command", "command": "great statusline --powerline"}),
+            serde_json::json!({"type": "command", "command": "great statusline", "padding": 2}),
+            serde_json::json!({"type": "command", "command": "great statusline", "refreshInterval": 1}),
+        ] {
+            let mut settings = serde_json::json!({ "statusLine": custom });
+            assert!(!merge_loop_settings(&mut settings));
+            assert_eq!(settings["statusLine"], custom);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_settings_keeps_mode_and_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("dotfiles.json");
+        let link = dir.path().join("settings.json");
+        std::fs::write(&real, "{}").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        write_settings(&link, &serde_json::json!({"a": 1})).unwrap();
+
+        assert!(link.is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&real).unwrap(),
+            "{\n  \"a\": 1\n}\n"
+        );
+        assert_eq!(real.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(left.len(), 2, "no temporary file is left behind");
+    }
+
+    #[test]
+    fn test_teams_config_removed_only_when_ours() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let teams = dir.path().join("teams/loop");
+        let config = teams.join("config.json");
+        let put = |contents: &str| {
+            std::fs::create_dir_all(&teams).unwrap();
+            std::fs::write(&config, contents).unwrap();
+        };
+        assert!(!remove_shipped_teams_config(dir.path()).unwrap());
+
+        for theirs in [
+            r#"{"name": "loop", "description": "My own team"}"#,
+            r#"{"name": "other", "description": "great.sh Loop"}"#,
+            "not json",
+        ] {
+            put(theirs);
+            assert!(!remove_shipped_teams_config(dir.path()).unwrap());
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), theirs);
+        }
+
+        let ours = r#"{"name": "loop", "description": "great.sh Loop — 16-role agent team"}"#;
+        put(ours);
+        std::fs::write(teams.join("notes.md"), "mine").unwrap();
+        assert!(remove_shipped_teams_config(dir.path()).unwrap());
+        assert!(!config.exists());
+        assert!(teams.join("notes.md").exists());
+
+        std::fs::remove_file(teams.join("notes.md")).unwrap();
+        put(ours);
+        assert!(remove_shipped_teams_config(dir.path()).unwrap());
+        assert!(!teams.exists());
+        assert!(dir.path().join("teams").exists());
+    }
+
+    #[test]
+    fn test_check_hooks_config() {
+        let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("loop");
+        assert_eq!(check_hooks_config(&shipped), Ok(()));
+
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("hooks")).unwrap();
+        let check = |config: &str| {
+            std::fs::write(dir.path().join("hooks/hooks.json"), config).unwrap();
+            check_hooks_config(dir.path()).unwrap_err()
+        };
+        // Events at the root: the shape shipped up to 0.4.0, which never loaded.
+        let unwrapped = r#"{"Stop": [{"hooks": [{"type": "command", "command": "true"}]}]}"#;
+        assert!(check(unwrapped).contains("top-level"));
+        assert!(check(r#"{"hooks": {}}"#).contains("top-level"));
+        assert!(check(r#"{"hooks": {"Stop": [{"type": "command"}]}}"#).contains("malformed"));
+        assert!(check("{").contains("not valid JSON"));
+        let missing = r#"{"hooks": {"Stop": [{"hooks": [
+            {"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/a b.sh\" x"}]}]}}"#;
+        assert!(check(missing).contains("scripts/a b.sh is missing"));
     }
 
     #[test]

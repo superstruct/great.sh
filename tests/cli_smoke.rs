@@ -1763,53 +1763,6 @@ fn loop_install_force_flag_accepted() {
         .stdout(predicate::str::contains("--force"));
 }
 
-/// Requires `claude` CLI on PATH — run with GREAT_TEST_CLAUDE_CLI=1.
-#[test]
-#[ignore]
-fn loop_install_force_fresh_succeeds() {
-    let dir = TempDir::new().unwrap();
-    great()
-        .args(["loop", "install", "--force"])
-        .env("HOME", dir.path())
-        .assert()
-        .success();
-
-    assert!(dir
-        .path()
-        .join(".claude/plugins/great/agents/builder.md")
-        .exists());
-    assert!(dir
-        .path()
-        .join(".claude/plugins/great/skills/loop/SKILL.md")
-        .exists());
-    assert!(dir
-        .path()
-        .join(".claude/plugins/great/.claude-plugin/plugin.json")
-        .exists());
-    assert!(dir.path().join(".claude/teams/loop/config.json").exists());
-}
-
-/// Requires `claude` CLI on PATH — run with GREAT_TEST_CLAUDE_CLI=1.
-#[test]
-#[ignore]
-fn loop_install_force_overwrites_existing() {
-    let dir = TempDir::new().unwrap();
-
-    // First install
-    great()
-        .args(["loop", "install", "--force"])
-        .env("HOME", dir.path())
-        .assert()
-        .success();
-
-    // Second install with --force
-    great()
-        .args(["loop", "install", "--force"])
-        .env("HOME", dir.path())
-        .assert()
-        .success();
-}
-
 // -----------------------------------------------------------------------
 // Loop -- help, status, uninstall, and install artefacts
 // -----------------------------------------------------------------------
@@ -1844,75 +1797,6 @@ fn loop_uninstall_fresh_home_is_noop() {
         .success();
 }
 
-/// Requires `claude` CLI on PATH — run with GREAT_TEST_CLAUDE_CLI=1.
-#[test]
-#[ignore]
-fn loop_install_force_writes_hook_script() {
-    let dir = TempDir::new().unwrap();
-    great()
-        .args(["loop", "install", "--force"])
-        .env("HOME", dir.path())
-        .assert()
-        .success();
-
-    let hook = dir
-        .path()
-        .join(".claude/plugins/great/scripts/update-state.sh");
-    assert!(hook.exists(), "hook script must be written in plugin dir");
-}
-
-#[test]
-fn loop_install_force_writes_settings_json() {
-    let dir = TempDir::new().unwrap();
-
-    // Pre-create ~/.claude so the install can write settings.json
-    // even though `claude` CLI isn't available (the test will fail
-    // at plugin install, but we want to test the settings merge path).
-    // Instead, test settings.json creation directly.
-    let claude_dir = dir.path().join(".claude");
-    std::fs::create_dir_all(&claude_dir).unwrap();
-
-    // Simulate what run_install does for settings.json when no file exists
-    let default_settings = serde_json::json!({
-        "env": {
-            "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1"
-        },
-        "permissions": {
-            "allow": [
-                "Bash(cargo *)",
-                "Bash(pnpm *)",
-                "Read",
-                "Write",
-                "Edit",
-                "Glob",
-                "Grep",
-                "LS"
-            ]
-        },
-        "statusLine": {
-            "type": "command",
-            "command": "great statusline"
-        }
-    });
-    let settings_path = claude_dir.join("settings.json");
-    let formatted = serde_json::to_string_pretty(&default_settings).unwrap();
-    std::fs::write(&settings_path, &formatted).unwrap();
-
-    let content = std::fs::read_to_string(&settings_path).unwrap();
-    assert!(
-        !content.contains("great-loop/update-state.sh"),
-        "settings.json must NOT contain hooks (moved to plugin)"
-    );
-    assert!(
-        content.contains("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"),
-        "settings.json must contain agent teams env"
-    );
-    assert!(
-        content.contains("statusLine"),
-        "settings.json must contain statusLine"
-    );
-}
-
 #[test]
 fn loop_install_migrates_legacy_files() {
     let dir = TempDir::new().unwrap();
@@ -1929,14 +1813,15 @@ fn loop_install_migrates_legacy_files() {
     std::fs::write(commands_dir.join("loop.md"), "legacy").unwrap();
     std::fs::write(hooks_dir.join("update-state.sh"), "legacy").unwrap();
 
-    // Run install — will fail at claude CLI step but legacy migration runs first
+    // Without claude on PATH the install fails, but legacy migration runs first
     let result = great()
         .args(["loop", "install", "--force"])
         .env("HOME", dir.path())
+        .env("PATH", dir.path())
         .output()
         .unwrap();
 
-    // Legacy files should be removed regardless of claude CLI availability
+    assert!(!result.status.success());
     assert!(
         !claude_dir.join("agents").join("nightingale.md").exists(),
         "legacy agent file should be removed"
@@ -1953,9 +1838,6 @@ fn loop_install_migrates_legacy_files() {
             .exists(),
         "legacy hook script should be removed"
     );
-
-    // The command may fail if claude CLI isn't available, that's expected
-    let _ = result;
 }
 
 #[test]
