@@ -53,22 +53,6 @@ pub fn discover_config() -> Result<PathBuf> {
     }
 }
 
-/// Return the platform-specific data directory (~/.local/share/great on Linux).
-#[allow(dead_code)] // Planned for GROUP F (vault) and GROUP H (template registry).
-pub fn data_dir() -> Result<PathBuf> {
-    dirs::data_dir()
-        .map(|d| d.join("great"))
-        .ok_or_else(|| anyhow::anyhow!("could not determine data directory"))
-}
-
-/// Return the platform-specific config directory (~/.config/great on Linux).
-#[allow(dead_code)] // Planned for GROUP F (vault) and GROUP B (starship config).
-pub fn config_dir() -> Result<PathBuf> {
-    dirs::config_dir()
-        .map(|d| d.join("great"))
-        .ok_or_else(|| anyhow::anyhow!("could not determine config directory"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,21 +79,5 @@ mod tests {
         std::fs::write(&config_path, "this is not valid [[[ toml").unwrap();
         let result = load(Some(config_path.to_str().unwrap()));
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_data_dir_returns_path() {
-        let result = data_dir();
-        assert!(result.is_ok());
-        let path = result.unwrap();
-        assert!(path.to_string_lossy().contains("great"));
-    }
-
-    #[test]
-    fn test_config_dir_returns_path() {
-        let result = config_dir();
-        assert!(result.is_ok());
-        let path = result.unwrap();
-        assert!(path.to_string_lossy().contains("great"));
     }
 }

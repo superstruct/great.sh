@@ -13,16 +13,8 @@ pub trait PackageManager {
     /// Check if a package is installed.
     fn is_installed(&self, package: &str) -> bool;
 
-    /// Get the installed version of a package, if any.
-    #[allow(dead_code)] // Part of complete PackageManager interface; planned for GROUP D (doctor --fix).
-    fn installed_version(&self, package: &str) -> Option<String>;
-
     /// Install a package, optionally at a specific version.
     fn install(&self, package: &str, version: Option<&str>) -> Result<()>;
-
-    /// Update a package to the latest version.
-    #[allow(dead_code)] // Part of complete PackageManager interface; planned for GROUP E (update command).
-    fn update(&self, package: &str) -> Result<()>;
 }
 
 // -------------------------------------------------------------------
@@ -59,20 +51,6 @@ impl PackageManager for Homebrew {
             .unwrap_or(false)
     }
 
-    fn installed_version(&self, package: &str) -> Option<String> {
-        let output = std::process::Command::new("brew")
-            .args(["list", "--versions", package])
-            .output()
-            .ok()?;
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            // Format: "package 1.2.3" — take the version part
-            text.split_whitespace().nth(1).map(|v| v.to_string())
-        } else {
-            None
-        }
-    }
-
     fn install(&self, package: &str, version: Option<&str>) -> Result<()> {
         if !self.is_available() {
             bail!("brew is not installed");
@@ -98,24 +76,6 @@ impl PackageManager for Homebrew {
         if !status.success() {
             bail!(
                 "brew install {} failed with exit code {:?}",
-                package,
-                status.code()
-            );
-        }
-        Ok(())
-    }
-
-    fn update(&self, package: &str) -> Result<()> {
-        if !self.is_available() {
-            bail!("brew is not installed");
-        }
-        let status = std::process::Command::new("brew")
-            .args(["upgrade", package])
-            .status()
-            .context(format!("failed to run brew upgrade {}", package))?;
-        if !status.success() {
-            bail!(
-                "brew upgrade {} failed (exit code {:?})",
                 package,
                 status.code()
             );
@@ -170,22 +130,6 @@ impl PackageManager for Apt {
             .unwrap_or(false)
     }
 
-    fn installed_version(&self, package: &str) -> Option<String> {
-        let output = std::process::Command::new("dpkg")
-            .args(["-s", package])
-            .output()
-            .ok()?;
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                if let Some(version) = line.strip_prefix("Version: ") {
-                    return Some(version.trim().to_string());
-                }
-            }
-        }
-        None
-    }
-
     fn install(&self, package: &str, _version: Option<&str>) -> Result<()> {
         if !self.is_available() {
             bail!("apt-get is not installed");
@@ -218,36 +162,6 @@ impl PackageManager for Apt {
         }
         Ok(())
     }
-
-    fn update(&self, package: &str) -> Result<()> {
-        if !self.is_available() {
-            bail!("apt-get is not installed");
-        }
-        let mut cmd = std::process::Command::new("sudo");
-        if self.non_interactive {
-            cmd.arg("-n");
-        }
-        cmd.args(["apt-get", "install", "--only-upgrade", "-y", package]);
-        let status = cmd
-            .status()
-            .context(format!("failed to update {}", package))?;
-        if !status.success() {
-            if self.non_interactive {
-                bail!(
-                    "apt-get upgrade {} failed -- sudo requires a password. \
-                     Run interactively or use: sudo apt-get install --only-upgrade -y {}",
-                    package,
-                    package
-                );
-            }
-            bail!(
-                "apt-get upgrade {} failed (exit code {:?})",
-                package,
-                status.code()
-            );
-        }
-        Ok(())
-    }
 }
 
 // -------------------------------------------------------------------
@@ -271,26 +185,6 @@ impl PackageManager for CargoInstaller {
         command_exists(package)
     }
 
-    fn installed_version(&self, package: &str) -> Option<String> {
-        let output = std::process::Command::new(package)
-            .arg("--version")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .ok()?;
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let first_line = text.lines().next().unwrap_or("").trim();
-            if first_line.is_empty() {
-                None
-            } else {
-                Some(first_line.to_string())
-            }
-        } else {
-            None
-        }
-    }
-
     fn install(&self, package: &str, version: Option<&str>) -> Result<()> {
         if !self.is_available() {
             bail!("cargo is not installed");
@@ -311,25 +205,6 @@ impl PackageManager for CargoInstaller {
         if !status.success() {
             bail!(
                 "cargo install {} failed (exit code {:?})",
-                package,
-                status.code()
-            );
-        }
-        Ok(())
-    }
-
-    fn update(&self, package: &str) -> Result<()> {
-        if !self.is_available() {
-            bail!("cargo is not installed");
-        }
-        // cargo install --force will reinstall/update
-        let status = std::process::Command::new("cargo")
-            .args(["install", package, "--force"])
-            .status()
-            .context(format!("failed to update {}", package))?;
-        if !status.success() {
-            bail!(
-                "cargo install --force {} failed (exit code {:?})",
                 package,
                 status.code()
             );
@@ -359,27 +234,6 @@ impl PackageManager for NpmInstaller {
         command_exists(package)
     }
 
-    fn installed_version(&self, package: &str) -> Option<String> {
-        // Try running the binary --version first (more reliable)
-        let output = std::process::Command::new(package)
-            .arg("--version")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .ok()?;
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let first_line = text.lines().next().unwrap_or("").trim();
-            if first_line.is_empty() {
-                None
-            } else {
-                Some(first_line.to_string())
-            }
-        } else {
-            None
-        }
-    }
-
     fn install(&self, package: &str, version: Option<&str>) -> Result<()> {
         if !self.is_available() {
             bail!("npm is not installed -- install Node.js first");
@@ -399,24 +253,6 @@ impl PackageManager for NpmInstaller {
             bail!(
                 "npm install -g {} failed (exit code {:?})",
                 pkg_spec,
-                status.code()
-            );
-        }
-        Ok(())
-    }
-
-    fn update(&self, package: &str) -> Result<()> {
-        if !self.is_available() {
-            bail!("npm is not installed -- install Node.js first");
-        }
-        let status = std::process::Command::new("npm")
-            .args(["update", "-g", package])
-            .status()
-            .context(format!("failed to update {}", package))?;
-        if !status.success() {
-            bail!(
-                "npm update -g {} failed (exit code {:?})",
-                package,
                 status.code()
             );
         }

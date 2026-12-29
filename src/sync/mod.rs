@@ -16,14 +16,6 @@ pub fn export_config(config_path: &Path) -> Result<Vec<u8>> {
     Ok(content)
 }
 
-/// Import config from bytes.
-#[allow(dead_code)] // Planned for GROUP G (sync pull --apply).
-pub fn import_config(data: &[u8], config_path: &Path) -> Result<()> {
-    std::fs::write(config_path, data)
-        .context(format!("failed to write {}", config_path.display()))?;
-    Ok(())
-}
-
 /// Save a sync blob to local storage.
 pub fn save_local(data: &[u8]) -> Result<PathBuf> {
     let dir = sync_dir()?;
@@ -100,29 +92,6 @@ mod tests {
         assert!(
             result.is_err(),
             "export_config should return Err for a nonexistent file"
-        );
-    }
-
-    #[test]
-    fn test_import_export_roundtrip() {
-        let tmp = TempDir::new().expect("failed to create temp dir");
-        let original = tmp.path().join("original.toml");
-        let restored = tmp.path().join("restored.toml");
-
-        let content = b"[settings]\ntheme = \"dark\"\n";
-        std::fs::write(&original, content).expect("failed to write original file");
-
-        // Export from the original file
-        let exported = export_config(&original).expect("export_config failed");
-
-        // Import into a new location
-        import_config(&exported, &restored).expect("import_config failed");
-
-        // Verify the restored file matches
-        let restored_content = std::fs::read(&restored).expect("failed to read restored file");
-        assert_eq!(
-            restored_content, content,
-            "imported config should match the original content"
         );
     }
 

@@ -31,28 +31,6 @@ impl MiseManager {
         command_exists("mise")
     }
 
-    /// Get the mise version string.
-    #[allow(dead_code)] // Planned for doctor version display and status --verbose.
-    pub fn version() -> Option<String> {
-        let output = std::process::Command::new("mise")
-            .arg("--version")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .ok()?;
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let first_line = text.lines().next().unwrap_or("").trim();
-            if first_line.is_empty() {
-                None
-            } else {
-                Some(first_line.to_string())
-            }
-        } else {
-            None
-        }
-    }
-
     /// Install mise itself. Prefers Homebrew when available, falls back to curl installer.
     pub fn ensure_installed() -> Result<()> {
         if Self::is_available() {
@@ -323,15 +301,6 @@ mod tests {
         assert!(MiseManager::version_matches("3", "3.12.5"));
         // "3" does NOT match "30.0.0"
         assert!(!MiseManager::version_matches("3", "30.0.0"));
-    }
-
-    // ---------------------------------------------------------------
-    // version (no-panic test)
-    // ---------------------------------------------------------------
-
-    #[test]
-    fn test_version_does_not_panic() {
-        let _ = MiseManager::version();
     }
 
     // ---------------------------------------------------------------

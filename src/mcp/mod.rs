@@ -50,26 +50,9 @@ impl McpJsonConfig {
         Ok(())
     }
 
-    /// Add a server from a [`McpConfig`] entry parsed from `great.toml`.
-    #[allow(dead_code)] // Planned for GROUP C (mcp add command).
-    pub fn add_server(&mut self, name: &str, config: &McpConfig) {
-        let entry = McpServerEntry {
-            command: config.command.clone(),
-            args: config.args.clone(),
-            env: config.env.clone(),
-        };
-        self.mcp_servers.insert(name.to_string(), entry);
-    }
-
     /// Check if a server with the given name is already configured.
     pub fn has_server(&self, name: &str) -> bool {
         self.mcp_servers.contains_key(name)
-    }
-
-    /// List all configured server names.
-    #[allow(dead_code)] // Planned for GROUP C (mcp add command).
-    pub fn server_names(&self) -> Vec<&String> {
-        self.mcp_servers.keys().collect()
     }
 }
 
@@ -93,12 +76,6 @@ pub fn resolve_env(env: &HashMap<String, String>) -> HashMap<String, String> {
 /// Return the project-level `.mcp.json` path (in the current directory).
 pub fn project_mcp_path() -> PathBuf {
     PathBuf::from(".mcp.json")
-}
-
-/// Return the user-level Claude config path (`~/.claude.json`).
-#[allow(dead_code)] // Planned for user-level MCP config support.
-pub fn user_mcp_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".claude.json"))
 }
 
 /// Test if an MCP server can start by spawning it and checking for a running process.
@@ -140,15 +117,12 @@ mod tests {
     #[test]
     fn test_mcp_json_roundtrip() {
         let mut config = McpJsonConfig::default();
-        let mcp = McpConfig {
+        let mcp = McpServerEntry {
             command: "npx".to_string(),
             args: Some(vec!["-y".to_string(), "server-fs".to_string()]),
             env: None,
-            transport: None,
-            url: None,
-            enabled: None,
         };
-        config.add_server("filesystem", &mcp);
+        config.mcp_servers.insert("filesystem".to_string(), mcp);
 
         let json = serde_json::to_string_pretty(&config).unwrap();
         let parsed: McpJsonConfig = serde_json::from_str(&json).unwrap();
@@ -167,15 +141,12 @@ mod tests {
     #[test]
     fn test_mcp_json_format() {
         let mut config = McpJsonConfig::default();
-        let mcp = McpConfig {
+        let mcp = McpServerEntry {
             command: "node".to_string(),
             args: Some(vec!["server.js".to_string()]),
             env: Some(HashMap::from([("PORT".to_string(), "3000".to_string())])),
-            transport: None,
-            url: None,
-            enabled: None,
         };
-        config.add_server("test-server", &mcp);
+        config.mcp_servers.insert("test-server".to_string(), mcp);
 
         let json = serde_json::to_string(&config).unwrap();
         // Verify top-level key is "mcpServers"
@@ -210,35 +181,6 @@ mod tests {
     }
 
     #[test]
-    fn test_server_names() {
-        let mut config = McpJsonConfig::default();
-        let mcp_a = McpConfig {
-            command: "cmd-a".to_string(),
-            args: None,
-            env: None,
-            transport: None,
-            url: None,
-            enabled: None,
-        };
-        let mcp_b = McpConfig {
-            command: "cmd-b".to_string(),
-            args: None,
-            env: None,
-            transport: None,
-            url: None,
-            enabled: None,
-        };
-        config.add_server("alpha", &mcp_a);
-        config.add_server("beta", &mcp_b);
-
-        let mut names: Vec<&String> = config.server_names();
-        names.sort();
-        assert_eq!(names.len(), 2);
-        assert_eq!(names[0], "alpha");
-        assert_eq!(names[1], "beta");
-    }
-
-    #[test]
     fn test_load_nonexistent_returns_empty() {
         let path = Path::new("/tmp/great_test_nonexistent_mcp.json");
         let config = McpJsonConfig::load(path).unwrap();
@@ -251,15 +193,12 @@ mod tests {
         let path = dir.path().join(".mcp.json");
 
         let mut config = McpJsonConfig::default();
-        let mcp = McpConfig {
+        let mcp = McpServerEntry {
             command: "echo".to_string(),
             args: Some(vec!["hello".to_string()]),
             env: None,
-            transport: None,
-            url: None,
-            enabled: None,
         };
-        config.add_server("echo-server", &mcp);
+        config.mcp_servers.insert("echo-server".to_string(), mcp);
         config.save(&path).unwrap();
 
         let loaded = McpJsonConfig::load(&path).unwrap();
@@ -271,14 +210,5 @@ mod tests {
     fn test_project_mcp_path() {
         let path = project_mcp_path();
         assert_eq!(path, PathBuf::from(".mcp.json"));
-    }
-
-    #[test]
-    fn test_user_mcp_path() {
-        // Should return Some on any system with a home directory
-        let path = user_mcp_path();
-        if let Some(p) = path {
-            assert!(p.to_string_lossy().contains(".claude.json"));
-        }
     }
 }
