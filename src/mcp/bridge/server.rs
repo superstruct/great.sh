@@ -595,10 +595,8 @@ impl GreatBridge {
 /// Fill in what the tool attributes cannot say: hints that depend on the
 /// access level, the size of results, and schemas without Rust's own formats.
 fn describe_behaviour(tool: &mut Tool, access: AccessLevel) {
-    for schema in [Some(&mut tool.input_schema), tool.output_schema.as_mut()] {
-        if let Some(schema) = schema {
-            Arc::make_mut(schema).values_mut().for_each(drop_formats);
-        }
+    for schema in std::iter::once(&mut tool.input_schema).chain(&mut tool.output_schema) {
+        Arc::make_mut(schema).values_mut().for_each(drop_formats);
     }
     // Tools without annotations of their own are the ones that call a backend.
     if tool.annotations.is_none() {
