@@ -1,91 +1,104 @@
-/// Static configuration for a supported AI CLI backend.
-#[derive(Debug, Clone)]
-pub struct BackendConfig {
-    /// Backend identifier: "gemini", "codex", "claude", "grok", "ollama".
-    pub name: &'static str,
-    /// Human-readable display name for doctor/diagnostic output.
-    #[allow(dead_code)]
-    // Set for API completeness; doctor reads from BackendSpec via all_backend_specs().
-    pub display_name: &'static str,
-    /// Resolved absolute path to the CLI binary.
-    pub binary: String,
-    /// Model override (set via config or tool call parameter).
-    pub model: Option<String>,
-    /// CLI flag to bypass interactive approval prompts.
-    pub auto_approve_flag: Option<&'static str>,
-    /// Environment variable name for the API key (None = uses login/no key).
-    #[allow(dead_code)]
-    // Set for API completeness; doctor reads from BackendSpec via all_backend_specs().
-    pub api_key_env: Option<&'static str>,
-    /// CLI flags to enable structured/JSON output from this backend.
-    pub output_format_flags: &'static [&'static str],
+//! The AI CLIs the bridge can call, and the command line for each.
+
+use std::path::PathBuf;
+
+use super::exec::{CommandSpec, PrivateFile};
+use super::nesting::DEPTH_ENV;
+use crate::config::schema::AccessLevel;
+
+/// Prompts above this size are refused. Gemini silently cuts stdin at 8 MiB,
+/// and Claude rejects more than 10 MB.
+const MAX_PROMPT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Longest accepted model name, effort level or session ID.
+const MAX_TOKEN_CHARS: usize = 256;
+
+/// A supported AI CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Gemini,
+    Codex,
+    Claude,
+    Grok,
+    Ollama,
 }
 
-/// Per-backend static defaults.
+/// Per-backend static metadata.
 struct BackendSpec {
+    backend: Backend,
+    /// Identifier used in config and tool calls; also the default binary name.
     name: &'static str,
     display_name: &'static str,
-    default_binary: &'static str,
     env_override: &'static str,
-    auto_approve_flag: Option<&'static str>,
+    /// Environment variable holding the API key (`None` = login or no key).
     api_key_env: Option<&'static str>,
-    default_model: Option<&'static str>,
-    /// CLI flags to enable structured/JSON output from this backend.
-    output_format_flags: &'static [&'static str],
 }
 
 const BACKEND_SPECS: &[BackendSpec] = &[
     BackendSpec {
+        backend: Backend::Gemini,
         name: "gemini",
         display_name: "Gemini CLI",
-        default_binary: "gemini",
         env_override: "GREAT_GEMINI_CLI",
-        auto_approve_flag: Some("-y"),
         api_key_env: Some("GEMINI_API_KEY"),
-        default_model: None,
-        output_format_flags: &["--output-format", "json"],
     },
     BackendSpec {
+        backend: Backend::Codex,
         name: "codex",
         display_name: "Codex CLI",
-        default_binary: "codex",
         env_override: "GREAT_CODEX_CLI",
-        auto_approve_flag: Some("--full-auto"),
         api_key_env: Some("OPENAI_API_KEY"),
-        default_model: None,
-        output_format_flags: &["--json"],
     },
     BackendSpec {
+        backend: Backend::Claude,
         name: "claude",
         display_name: "Claude CLI",
-        default_binary: "claude",
         env_override: "GREAT_CLAUDE_CLI",
-        auto_approve_flag: Some("--dangerously-skip-permissions"),
         api_key_env: None,
-        default_model: None,
-        output_format_flags: &["--output-format", "stream-json", "--verbose"],
     },
     BackendSpec {
+        backend: Backend::Grok,
         name: "grok",
         display_name: "Grok CLI",
-        default_binary: "grok",
         env_override: "GREAT_GROK_CLI",
-        auto_approve_flag: Some("-y"),
         api_key_env: Some("XAI_API_KEY"),
-        default_model: None,
-        output_format_flags: &[],
     },
     BackendSpec {
+        backend: Backend::Ollama,
         name: "ollama",
         display_name: "Ollama",
-        default_binary: "ollama",
         env_override: "GREAT_OLLAMA_CLI",
-        auto_approve_flag: None,
         api_key_env: None,
-        default_model: Some("llama3.2"),
-        output_format_flags: &[],
     },
 ];
+
+const DEFAULT_OLLAMA_MODEL: &str = "gemma4";
+
+/// A backend found on this machine.
+#[derive(Debug, Clone)]
+pub struct BackendConfig {
+    pub backend: Backend,
+    pub name: &'static str,
+    /// Path to the CLI binary.
+    pub binary: String,
+    /// Model used when a call names none (`None` = the CLI's own default).
+    pub default_model: Option<String>,
+}
+
+#[cfg(test)]
+impl BackendConfig {
+    /// A backend with a made-up path, for tests that start nothing.
+    pub fn for_test(name: &str) -> Option<Self> {
+        let spec = BACKEND_SPECS.iter().find(|spec| spec.name == name)?;
+        Some(Self {
+            backend: spec.backend,
+            name: spec.name,
+            binary: format!("/usr/bin/{name}"),
+            default_model: (spec.backend == Backend::Ollama)
+                .then(|| DEFAULT_OLLAMA_MODEL.to_string()),
+        })
+    }
+}
 
 /// Discover available backends by checking PATH (via `which` crate) and
 /// environment variable overrides.
@@ -99,28 +112,19 @@ pub fn discover_backends(filter: &[String]) -> Vec<BackendConfig> {
         .filter(|spec| filter.is_empty() || filter.iter().any(|f| f == spec.name))
         .filter_map(|spec| {
             let binary = std::env::var(spec.env_override).ok().or_else(|| {
-                which::which(spec.default_binary)
+                which::which(spec.name)
                     .ok()
                     .map(|p| p.to_string_lossy().to_string())
             })?;
-
-            // For ollama, check GREAT_OLLAMA_MODEL env for default model
-            let model = if spec.name == "ollama" {
+            let default_model = (spec.backend == Backend::Ollama).then(|| {
                 std::env::var("GREAT_OLLAMA_MODEL")
-                    .ok()
-                    .or_else(|| spec.default_model.map(|s| s.to_string()))
-            } else {
-                None
-            };
-
+                    .unwrap_or_else(|_| DEFAULT_OLLAMA_MODEL.to_string())
+            });
             Some(BackendConfig {
+                backend: spec.backend,
                 name: spec.name,
-                display_name: spec.display_name,
                 binary,
-                model,
-                auto_approve_flag: spec.auto_approve_flag,
-                api_key_env: spec.api_key_env,
-                output_format_flags: spec.output_format_flags,
+                default_model,
             })
         })
         .collect()
@@ -135,156 +139,269 @@ pub fn all_backend_specs() -> Vec<(&'static str, &'static str, Option<&'static s
         .collect()
 }
 
-/// The result of `build_command_args`: binary, CLI args, and an optional
-/// prompt to pipe via stdin (for prompts exceeding `ARG_MAX`).
-pub struct CommandSpec {
-    pub binary: String,
-    pub args: Vec<String>,
-    /// When set, the prompt is delivered via stdin instead of as a CLI arg.
-    /// The caller should use `Stdio::piped()` and write these bytes, then
-    /// close stdin.
-    pub stdin_prompt: Option<String>,
+/// One request to a backend.
+#[derive(Debug, Clone, Default)]
+pub struct Invocation {
+    pub prompt: String,
+    pub system_prompt: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub session_id: Option<String>,
+    pub work_dir: Option<PathBuf>,
 }
 
-/// Byte threshold above which prompts are delivered via stdin for backends
-/// that support stdin prompt input (currently codex). ~100K chars ≈ 100 KB.
-const STDIN_PROMPT_THRESHOLD: usize = 100_000;
-
-/// Build the command arguments for invoking a backend with a prompt.
+/// Rules that keep a Gemini session read-only.
 ///
-/// Returns a `CommandSpec` ready for `tokio::process::Command`.
-/// When `auto_approve` is `false`, the backend's auto-approval flag
-/// (e.g. `--dangerously-skip-permissions`) is suppressed. Note that
-/// backends invoked without auto-approval may prompt on stdin; since
-/// the bridge does not pipe stdin, they will typically detect a
-/// non-TTY and either error or auto-decline.
-pub fn build_command_args(
-    backend: &BackendConfig,
-    prompt: &str,
-    model_override: Option<&str>,
-    system_prompt: Option<&str>,
-    auto_approve: bool,
-    session_id: Option<&str>,
-) -> CommandSpec {
-    let mut args = Vec::new();
-    let mut stdin_prompt: Option<String> = None;
+/// `--approval-mode plan` is not enough: without a terminal, Gemini approves
+/// leaving plan mode on its own and carries on with every tool allowed. A
+/// user's own policies can also allow the shell. Admin rules outrank both.
+const GEMINI_READ_ONLY_POLICY: &str = r#"[[rule]]
+toolName = "*"
+decision = "deny"
+priority = 100
+denyMessage = "This session has read-only access."
 
-    if backend.name == "ollama" {
-        // ollama run <model> <prompt>
-        args.push("run".to_string());
-        let model = model_override
-            .map(|s| s.to_string())
-            .or_else(|| backend.model.clone())
-            .unwrap_or_else(|| "llama3.2".to_string());
-        args.push(model);
-        args.push(prompt.to_string());
-    } else if backend.name == "codex" {
-        // codex exec [OPTIONS] [PROMPT] — non-interactive mode with positional prompt
-        // Session resume: codex exec resume <thread_id> [OPTIONS] [PROMPT]
-        if let Some(sid) = session_id {
-            args.push("exec".to_string());
-            args.push("resume".to_string());
-            args.push(sid.to_string());
-        } else {
-            args.push("exec".to_string());
-        }
-        if auto_approve {
-            if let Some(flag) = backend.auto_approve_flag {
-                args.push(flag.to_string());
+[[rule]]
+toolName = [
+  "glob", "grep_search", "list_directory", "read_file", "read_many_files",
+  "google_web_search", "update_topic", "complete_task",
+]
+decision = "allow"
+priority = 200
+"#;
+
+/// Built-in tools left available to a read-only Claude session.
+const CLAUDE_READ_ONLY_TOOLS: &str = "Read,Grep,Glob,WebSearch,WebFetch";
+
+/// Built-in tools left available to a read-only Grok session.
+const GROK_READ_ONLY_TOOLS: &str = "read_file,grep,list_dir,web_search,web_fetch";
+
+/// Build the command that sends `call` to `config`'s CLI.
+///
+/// Prompts never appear in the argument list: other users can read it, and
+/// Linux limits a single argument to 128 KiB. They go through stdin, or a
+/// private file where the CLI ignores stdin.
+pub fn build_command(
+    config: &BackendConfig,
+    call: &Invocation,
+    access: AccessLevel,
+) -> Result<CommandSpec, String> {
+    let model = call.model.as_deref().or(config.default_model.as_deref());
+    check_token("model", model)?;
+    check_token("effort", call.effort.as_deref())?;
+    check_token("session_id", call.session_id.as_deref())?;
+    if call.prompt.trim().is_empty() {
+        return Err("the prompt is empty".to_string());
+    }
+
+    let mut spec = CommandSpec {
+        binary: config.binary.clone(),
+        env: vec![(DEPTH_ENV, "1")],
+        cwd: call.work_dir.clone(),
+        ..Default::default()
+    };
+    let resume = call.session_id.as_deref();
+    let effort = call.effort.as_deref();
+    let mut prompt = call.prompt.clone();
+
+    let mut args = Args::default();
+    match config.backend {
+        Backend::Claude => {
+            args.add(["-p", "--output-format", "stream-json", "--verbose"]);
+            match access {
+                // The tool list is what enforces this level: dontAsk alone
+                // still runs whatever the user's settings pre-approve.
+                AccessLevel::ReadOnly => args.add([
+                    "--tools",
+                    CLAUDE_READ_ONLY_TOOLS,
+                    "--permission-mode",
+                    "dontAsk",
+                    "--strict-mcp-config",
+                ]),
+                AccessLevel::WorkspaceWrite => args.add(["--permission-mode", "acceptEdits"]),
+                AccessLevel::Full => args.add(["--dangerously-skip-permissions"]),
             }
-        }
-        // Output format flags (e.g. --json)
-        for flag in backend.output_format_flags {
-            args.push((*flag).to_string());
-        }
-        if let Some(m) = model_override.or(backend.model.as_deref()) {
-            args.push("--model".to_string());
-            args.push(m.to_string());
-        }
-        // System prompt prepended (codex has no native --system-prompt)
-        let final_prompt = if let Some(sp) = system_prompt {
-            format!("SYSTEM: {}\n\nTASK: {}", sp, prompt)
-        } else {
-            prompt.to_string()
-        };
-        if final_prompt.len() > STDIN_PROMPT_THRESHOLD {
-            stdin_prompt = Some(final_prompt);
-        } else {
-            // Use `--` to prevent prompt content from being parsed as flags
-            // (e.g. file content starting with `---`)
-            args.push("--".to_string());
-            args.push(final_prompt);
-        }
-    } else {
-        // Standard pattern: [binary] [auto_approve_flag] [output_flags] -p <prompt>
-        // Used by gemini, claude, grok.
-        if auto_approve {
-            if let Some(flag) = backend.auto_approve_flag {
-                args.push(flag.to_string());
+            args.option("--model", model);
+            if let Some(level) = effort {
+                const LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+                if !LEVELS.contains(&level) {
+                    return Err(format!(
+                        "claude does not support effort '{level}'; use one of: {}",
+                        LEVELS.join(", ")
+                    ));
+                }
+                args.add(["--effort", level]);
             }
-        }
-        // Output format flags (e.g. --output-format stream-json --verbose)
-        for flag in backend.output_format_flags {
-            args.push((*flag).to_string());
-        }
-        // Session resume for claude: -r <session_id> (before -p)
-        if backend.name == "claude" {
-            if let Some(sid) = session_id {
-                args.push("-r".to_string());
-                args.push(sid.to_string());
-            }
-        } else if session_id.is_some() {
-            // gemini's -r is index-based (not ID-based), grok has no session support
-            tracing::warn!(
-                "session_id not supported for backend '{}', ignoring",
-                backend.name
-            );
-        }
-        // System prompt injection (claude supports --append-system-prompt)
-        if let Some(sp) = system_prompt {
-            if backend.name == "claude" {
-                args.push("--append-system-prompt".to_string());
-                args.push(sp.to_string());
-            }
-            // For other backends, system prompt is prepended to the main prompt below.
-        }
-        if let Some(m) = model_override.or(backend.model.as_deref()) {
-            args.push("--model".to_string());
-            args.push(m.to_string());
-        }
-        args.push("-p".to_string());
-        // For backends without native system prompt support, prepend it.
-        // Prefix with a space if the prompt starts with '-' to prevent
-        // yargs-based CLIs (gemini) from misinterpreting it as a flag.
-        let final_prompt = if let Some(sp) = system_prompt {
-            if backend.name != "claude" {
-                format!("SYSTEM: {}\n\nTASK: {}", sp, prompt)
+            args.option("--resume", resume);
+            // A resumed session keeps the system prompt it started with, so
+            // new instructions have to travel with the message.
+            if let (Some(system), None) = (&call.system_prompt, resume) {
+                let file = private_file("txt", system)?;
+                args.path("--append-system-prompt-file", &file);
+                spec.files.push(file);
             } else {
-                prompt.to_string()
+                prompt = with_system_prompt(prompt, call.system_prompt.as_deref());
             }
-        } else {
-            prompt.to_string()
-        };
-        if final_prompt.len() > STDIN_PROMPT_THRESHOLD {
-            // claude/gemini/grok require a positional value for -p. Feeding stdin
-            // here produces incorrect results because the backend reads the -p arg.
-            // Keep the prompt as an argument for correctness.
-            tracing::warn!(
-                "prompt exceeds threshold for backend '{}'; passing via argv",
-                backend.name
-            );
-            args.push(final_prompt);
-        } else if final_prompt.starts_with('-') {
-            args.push(format!(" {}", final_prompt));
-        } else {
-            args.push(final_prompt);
+            spec.stdin = Some(prompt);
+        }
+        Backend::Codex => {
+            let sandbox = match access {
+                AccessLevel::ReadOnly => "read-only",
+                AccessLevel::WorkspaceWrite => "workspace-write",
+                AccessLevel::Full => "danger-full-access",
+            };
+            args.add(["exec", "--sandbox", sandbox]);
+            if resume.is_some() {
+                // A resumed session returns to its old directory unless told
+                // otherwise. Both flags must come before the subcommand.
+                if let Some(dir) = &call.work_dir {
+                    args.add(["--cd"]);
+                    args.0.push(dir.display().to_string());
+                }
+                args.add(["resume"]);
+            }
+            args.add(["--json", "--skip-git-repo-check"]);
+            args.option("--model", model);
+            args.option("--effort", effort);
+            args.add(resume);
+            args.add(["-"]);
+            spec.stdin = Some(with_system_prompt(prompt, call.system_prompt.as_deref()));
+        }
+        Backend::Gemini => {
+            if effort.is_some() {
+                return Err(
+                    "gemini has no effort setting; leave out `effort` or choose another backend"
+                        .to_string(),
+                );
+            }
+            args.add(["--output-format", "json", "--skip-trust", "--approval-mode"]);
+            match access {
+                AccessLevel::ReadOnly => {
+                    // No server is called "none", so none are started.
+                    args.add(["default", "--allowed-mcp-server-names", "none"]);
+                    let file = private_file("toml", GEMINI_READ_ONLY_POLICY)?;
+                    args.path("--admin-policy", &file);
+                    spec.files.push(file);
+                }
+                AccessLevel::WorkspaceWrite => args.add(["auto_edit"]),
+                AccessLevel::Full => args.add(["yolo"]),
+            }
+            args.option("--model", model);
+            args.option("--resume", resume);
+            spec.stdin = Some(with_system_prompt(prompt, call.system_prompt.as_deref()));
+        }
+        Backend::Grok => {
+            args.add(["--output-format", "streaming-messages-json"]);
+            match access {
+                // Grok carries on unsandboxed when the kernel lacks support,
+                // so the tool list and permission mode back the sandbox up.
+                AccessLevel::ReadOnly => args.add([
+                    "--sandbox",
+                    "read-only",
+                    "--permission-mode",
+                    "dontAsk",
+                    "--tools",
+                    GROK_READ_ONLY_TOOLS,
+                    "--deny",
+                    "mcp__*",
+                ]),
+                AccessLevel::WorkspaceWrite => {
+                    args.add(["--sandbox", "workspace", "--permission-mode", "acceptEdits"]);
+                }
+                AccessLevel::Full => args.add(["--always-approve"]),
+            }
+            args.option("--model", model);
+            args.option("--effort", effort);
+            args.option("--resume", resume);
+            // Grok does not read stdin in headless mode.
+            prompt = with_system_prompt(prompt, call.system_prompt.as_deref());
+            check_prompt_size(&prompt)?;
+            let file = private_file("txt", &prompt)?;
+            args.path("--prompt-file", &file);
+            spec.files.push(file);
+            // Grok also loads Claude's MCP servers, this bridge among them.
+            spec.env.push(("GROK_CLAUDE_MCPS_ENABLED", "false"));
+        }
+        Backend::Ollama => {
+            if resume.is_some() {
+                return Err("ollama cannot resume sessions; leave out `session_id`".to_string());
+            }
+            args.add(["run", "--hidethinking"]);
+            if let Some(level) = effort {
+                args.0.push(format!("--think={level}"));
+            }
+            args.add(model);
+            spec.stdin = Some(with_system_prompt(prompt, call.system_prompt.as_deref()));
+        }
+    }
+    if let Some(prompt) = &spec.stdin {
+        check_prompt_size(prompt)?;
+    }
+    spec.args = args.0;
+    Ok(spec)
+}
+
+/// Command-line arguments under construction.
+#[derive(Default)]
+struct Args(Vec<String>);
+
+impl Args {
+    fn add<'a>(&mut self, args: impl IntoIterator<Item = &'a str>) {
+        self.0.extend(args.into_iter().map(str::to_string));
+    }
+
+    fn option(&mut self, flag: &str, value: Option<&str>) {
+        if let Some(value) = value {
+            self.add([flag, value]);
         }
     }
 
-    CommandSpec {
-        binary: backend.binary.clone(),
-        args,
-        stdin_prompt,
+    fn path(&mut self, flag: &str, file: &PrivateFile) {
+        self.add([flag]);
+        self.0.push(file.path().display().to_string());
+    }
+}
+
+fn private_file(extension: &str, contents: &str) -> Result<PrivateFile, String> {
+    PrivateFile::create(extension, contents)
+        .map_err(|e| format!("could not write a temporary file for the backend: {e}"))
+}
+
+/// Prepend a system prompt for CLIs without a way to pass one separately.
+fn with_system_prompt(prompt: String, system_prompt: Option<&str>) -> String {
+    match system_prompt {
+        Some(system) => format!("SYSTEM: {system}\n\nTASK: {prompt}"),
+        None => prompt,
+    }
+}
+
+fn check_prompt_size(prompt: &str) -> Result<(), String> {
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return Err(format!(
+            "the prompt is {} bytes; the limit is {MAX_PROMPT_BYTES}",
+            prompt.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Check a value that becomes a command-line argument. One that starts with a
+/// dash would be read as a flag, which could lift the access restrictions.
+fn check_token(what: &str, value: Option<&str>) -> Result<(), String> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    let valid = !value.is_empty()
+        && !value.starts_with('-')
+        && value.chars().count() <= MAX_TOKEN_CHARS
+        && !value.chars().any(|c| c.is_whitespace() || c.is_control());
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid {what}: it must be 1 to {MAX_TOKEN_CHARS} characters, \
+             without spaces, and must not start with '-'"
+        ))
     }
 }
 
@@ -292,184 +409,262 @@ pub fn build_command_args(
 mod tests {
     use super::*;
 
-    fn make_backend(name: &'static str) -> BackendConfig {
-        let spec = BACKEND_SPECS.iter().find(|s| s.name == name).unwrap();
-        BackendConfig {
-            name: spec.name,
-            display_name: spec.display_name,
-            binary: format!("/usr/bin/{}", spec.default_binary),
-            model: spec.default_model.map(|s| s.to_string()),
-            auto_approve_flag: spec.auto_approve_flag,
-            api_key_env: spec.api_key_env,
-            output_format_flags: spec.output_format_flags,
+    const LEVELS: [AccessLevel; 3] = [
+        AccessLevel::ReadOnly,
+        AccessLevel::WorkspaceWrite,
+        AccessLevel::Full,
+    ];
+
+    fn config(name: &str) -> BackendConfig {
+        BackendConfig::for_test(name).unwrap()
+    }
+
+    fn hello() -> Invocation {
+        Invocation {
+            prompt: "hello".to_string(),
+            ..Default::default()
         }
     }
 
-    #[test]
-    fn test_backend_specs_complete() {
-        assert_eq!(BACKEND_SPECS.len(), 5);
-        let names: Vec<&str> = BACKEND_SPECS.iter().map(|s| s.name).collect();
-        assert!(names.contains(&"gemini"));
-        assert!(names.contains(&"codex"));
-        assert!(names.contains(&"claude"));
-        assert!(names.contains(&"grok"));
-        assert!(names.contains(&"ollama"));
+    /// The arguments, with temporary file paths replaced by their extension.
+    fn args(name: &str, call: &Invocation, access: AccessLevel) -> String {
+        let spec = build_command(&config(name), call, access).unwrap();
+        let mut line = spec.args.join(" ");
+        for file in &spec.files {
+            let path = file.path();
+            let extension = path.extension().unwrap().to_str().unwrap();
+            line = line.replace(path.to_str().unwrap(), &format!("FILE.{extension}"));
+        }
+        line
     }
 
     #[test]
-    fn test_build_command_args_ollama() {
-        let backend = make_backend("ollama");
-        let spec = build_command_args(&backend, "hello world", None, None, true, None);
-        assert_eq!(spec.binary, "/usr/bin/ollama");
-        assert_eq!(spec.args, vec!["run", "llama3.2", "hello world"]);
-        assert!(spec.stdin_prompt.is_none());
-    }
-
-    #[test]
-    fn test_build_command_args_claude() {
-        let backend = make_backend("claude");
-        let spec = build_command_args(&backend, "hello", None, None, true, None);
-        assert_eq!(spec.binary, "/usr/bin/claude");
+    fn claude_command_lines() {
         assert_eq!(
-            spec.args,
-            vec![
-                "--dangerously-skip-permissions",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-                "-p",
-                "hello"
+            LEVELS.map(|access| args("claude", &hello(), access)),
+            [
+                "-p --output-format stream-json --verbose \
+                 --tools Read,Grep,Glob,WebSearch,WebFetch \
+                 --permission-mode dontAsk --strict-mcp-config",
+                "-p --output-format stream-json --verbose --permission-mode acceptEdits",
+                "-p --output-format stream-json --verbose --dangerously-skip-permissions",
             ]
         );
     }
 
     #[test]
-    fn test_build_command_args_claude_with_system_prompt() {
-        let backend = make_backend("claude");
-        let spec = build_command_args(&backend, "hello", None, Some("You are helpful"), true, None);
-        assert!(spec.args.contains(&"--append-system-prompt".to_string()));
-        assert!(spec.args.contains(&"You are helpful".to_string()));
-    }
-
-    #[test]
-    fn test_build_command_args_gemini_with_system_prompt() {
-        let backend = make_backend("gemini");
-        let spec = build_command_args(&backend, "hello", None, Some("You are helpful"), true, None);
-        // System prompt should be prepended to the prompt text
-        assert!(spec
-            .args
-            .last()
-            .is_some_and(|a| a.contains("SYSTEM: You are helpful")));
-        assert!(spec.args.last().is_some_and(|a| a.contains("TASK: hello")));
-    }
-
-    #[test]
-    fn test_build_command_args_claude_no_auto_approve() {
-        let backend = make_backend("claude");
-        let spec = build_command_args(&backend, "hello", None, None, false, None);
-        assert!(!spec
-            .args
-            .contains(&"--dangerously-skip-permissions".to_string()));
-        assert!(spec.args.contains(&"-p".to_string()));
-        assert!(spec.args.contains(&"hello".to_string()));
-    }
-
-    #[test]
-    fn test_build_command_args_codex() {
-        let backend = make_backend("codex");
-        let spec = build_command_args(&backend, "hello", None, None, true, None);
-        assert_eq!(spec.binary, "/usr/bin/codex");
+    fn codex_command_lines() {
         assert_eq!(
-            spec.args,
-            vec!["exec", "--full-auto", "--json", "--", "hello"]
+            LEVELS.map(|access| args("codex", &hello(), access)),
+            [
+                "exec --sandbox read-only --json --skip-git-repo-check -",
+                "exec --sandbox workspace-write --json --skip-git-repo-check -",
+                "exec --sandbox danger-full-access --json --skip-git-repo-check -",
+            ]
         );
     }
 
     #[test]
-    fn test_build_command_args_codex_with_system_prompt() {
-        let backend = make_backend("codex");
-        let spec = build_command_args(&backend, "task", None, Some("You are helpful"), true, None);
-        assert_eq!(spec.args[0], "exec");
-        assert!(spec
-            .args
-            .last()
-            .unwrap()
-            .contains("SYSTEM: You are helpful"));
-        assert!(spec.args.last().unwrap().contains("TASK: task"));
-    }
-
-    #[test]
-    fn test_build_command_args_dash_prefix_escaped() {
-        let backend = make_backend("gemini");
-        let spec = build_command_args(
-            &backend,
-            "--- FILE: test ---\ncontent",
-            None,
-            None,
-            true,
-            None,
+    fn gemini_command_lines() {
+        assert_eq!(
+            LEVELS.map(|access| args("gemini", &hello(), access)),
+            [
+                "--output-format json --skip-trust --approval-mode default \
+                 --allowed-mcp-server-names none --admin-policy FILE.toml",
+                "--output-format json --skip-trust --approval-mode auto_edit",
+                "--output-format json --skip-trust --approval-mode yolo",
+            ]
         );
-        // Prompt should be space-prefixed to avoid yargs misinterpreting leading dashes
-        let prompt_arg = spec.args.last().unwrap();
-        assert!(prompt_arg.starts_with(' '));
-        assert!(prompt_arg.contains("--- FILE: test ---"));
     }
 
     #[test]
-    fn test_build_command_args_gemini_output_format() {
-        let backend = make_backend("gemini");
-        let spec = build_command_args(&backend, "hello", None, None, true, None);
-        assert!(spec.args.contains(&"--output-format".to_string()));
-        assert!(spec.args.contains(&"json".to_string()));
+    fn grok_command_lines() {
+        assert_eq!(
+            LEVELS.map(|access| args("grok", &hello(), access)),
+            [
+                "--output-format streaming-messages-json --sandbox read-only \
+                 --permission-mode dontAsk \
+                 --tools read_file,grep,list_dir,web_search,web_fetch \
+                 --deny mcp__* --prompt-file FILE.txt",
+                "--output-format streaming-messages-json --sandbox workspace \
+                 --permission-mode acceptEdits --prompt-file FILE.txt",
+                "--output-format streaming-messages-json --always-approve \
+                 --prompt-file FILE.txt",
+            ]
+        );
     }
 
     #[test]
-    fn test_build_command_args_codex_json_flag() {
-        let backend = make_backend("codex");
-        let spec = build_command_args(&backend, "hello", None, None, true, None);
-        assert!(spec.args.contains(&"--json".to_string()));
+    fn ollama_command_line_is_the_same_at_every_level() {
+        for access in LEVELS {
+            assert_eq!(
+                args("ollama", &hello(), access),
+                "run --hidethinking gemma4"
+            );
+        }
     }
 
     #[test]
-    fn test_build_command_args_claude_session_resume() {
-        let backend = make_backend("claude");
-        let spec = build_command_args(&backend, "hello", None, None, true, Some("session-abc-123"));
-        assert!(spec.args.contains(&"-r".to_string()));
-        assert!(spec.args.contains(&"session-abc-123".to_string()));
+    fn options_reach_each_cli() {
+        let call = Invocation {
+            model: Some("m1".to_string()),
+            effort: Some("high".to_string()),
+            session_id: Some("s1".to_string()),
+            work_dir: Some(PathBuf::from("/work")),
+            ..hello()
+        };
+        let access = AccessLevel::WorkspaceWrite;
+        assert_eq!(
+            args("claude", &call, access),
+            "-p --output-format stream-json --verbose --permission-mode acceptEdits \
+             --model m1 --effort high --resume s1"
+        );
+        assert_eq!(
+            args("codex", &call, access),
+            "exec --sandbox workspace-write --cd /work resume --json \
+             --skip-git-repo-check --model m1 --effort high s1 -"
+        );
+        assert_eq!(
+            args("grok", &call, access),
+            "--output-format streaming-messages-json --sandbox workspace \
+             --permission-mode acceptEdits --model m1 --effort high --resume s1 \
+             --prompt-file FILE.txt"
+        );
+
+        let without_effort = Invocation {
+            effort: None,
+            ..call.clone()
+        };
+        assert_eq!(
+            args("gemini", &without_effort, access),
+            "--output-format json --skip-trust --approval-mode auto_edit \
+             --model m1 --resume s1"
+        );
+        let without_session = Invocation {
+            session_id: None,
+            ..call
+        };
+        assert_eq!(
+            args("ollama", &without_session, access),
+            "run --hidethinking --think=high m1"
+        );
     }
 
     #[test]
-    fn test_build_command_args_codex_session_resume() {
-        let backend = make_backend("codex");
-        let spec = build_command_args(&backend, "hello", None, None, true, Some("thread-xyz-789"));
-        // codex exec resume <thread_id> ...
-        assert_eq!(spec.args[0], "exec");
-        assert_eq!(spec.args[1], "resume");
-        assert_eq!(spec.args[2], "thread-xyz-789");
+    fn unsupported_options_are_refused() {
+        let error = |name: &str, call: &Invocation| {
+            build_command(&config(name), call, AccessLevel::ReadOnly).unwrap_err()
+        };
+        let effort = |level: &str| Invocation {
+            effort: Some(level.to_string()),
+            ..hello()
+        };
+        assert!(error("gemini", &effort("high")).contains("no effort setting"));
+        assert!(error("claude", &effort("turbo")).contains("low, medium, high"));
+        let session = Invocation {
+            session_id: Some("s1".to_string()),
+            ..hello()
+        };
+        assert!(error("ollama", &session).contains("cannot resume"));
     }
 
     #[test]
-    fn test_build_command_args_stdin_for_long_prompt_codex() {
-        let backend = make_backend("codex");
-        let long_prompt = "x".repeat(STDIN_PROMPT_THRESHOLD + 1);
-        let spec = build_command_args(&backend, &long_prompt, None, None, true, None);
-        assert!(spec.stdin_prompt.is_some());
-        assert_eq!(spec.stdin_prompt.as_ref().unwrap().len(), long_prompt.len());
+    fn values_cannot_smuggle_flags() {
+        for value in ["--dangerously-skip-permissions", "-c", "", "a b", "a\nb"] {
+            let value = Some(value.to_string());
+            for call in [
+                Invocation {
+                    model: value.clone(),
+                    ..hello()
+                },
+                Invocation {
+                    effort: value.clone(),
+                    ..hello()
+                },
+                Invocation {
+                    session_id: value.clone(),
+                    ..hello()
+                },
+            ] {
+                let result = build_command(&config("codex"), &call, AccessLevel::ReadOnly);
+                assert!(result.unwrap_err().contains("invalid"), "{value:?}");
+            }
+        }
     }
 
     #[test]
-    fn test_build_command_args_no_stdin_for_long_prompt_claude() {
-        let backend = make_backend("claude");
-        let long_prompt = "x".repeat(STDIN_PROMPT_THRESHOLD + 1);
-        let spec = build_command_args(&backend, &long_prompt, None, None, true, None);
-        assert!(spec.stdin_prompt.is_none());
-        assert_eq!(spec.args.last(), Some(&long_prompt));
+    fn prompts_stay_out_of_the_argument_list() {
+        let call = Invocation {
+            prompt: "PROMPT-TEXT".to_string(),
+            system_prompt: Some("SYSTEM-TEXT".to_string()),
+            ..Default::default()
+        };
+        for spec in BACKEND_SPECS {
+            let command = build_command(&config(spec.name), &call, AccessLevel::ReadOnly).unwrap();
+            assert!(
+                !command.args.iter().any(|arg| arg.contains("-TEXT")),
+                "{}: {:?}",
+                spec.name,
+                command.args
+            );
+            let delivered: String = command
+                .files
+                .iter()
+                .map(|file| std::fs::read_to_string(file.path()).unwrap())
+                .chain(command.stdin.clone())
+                .collect();
+            assert!(delivered.contains("PROMPT-TEXT"), "{}", spec.name);
+            assert!(delivered.contains("SYSTEM-TEXT"), "{}", spec.name);
+        }
+    }
+
+    #[test]
+    fn resumed_claude_session_gets_system_prompt_in_the_message() {
+        let call = Invocation {
+            system_prompt: Some("be brief".to_string()),
+            session_id: Some("s1".to_string()),
+            ..hello()
+        };
+        let spec = build_command(&config("claude"), &call, AccessLevel::ReadOnly).unwrap();
+        assert!(spec.files.is_empty());
+        assert_eq!(
+            spec.stdin.as_deref(),
+            Some("SYSTEM: be brief\n\nTASK: hello")
+        );
+    }
+
+    #[test]
+    fn prompt_size_is_checked() {
+        for name in ["codex", "grok"] {
+            for (prompt, expected) in [
+                ("x".repeat(MAX_PROMPT_BYTES + 1), "limit is"),
+                (" \n".to_string(), "empty"),
+            ] {
+                let call = Invocation {
+                    prompt,
+                    ..Default::default()
+                };
+                let error = build_command(&config(name), &call, AccessLevel::ReadOnly).unwrap_err();
+                assert!(error.contains(expected), "{name}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn children_are_marked_as_nested() {
+        for spec in BACKEND_SPECS {
+            let command = build_command(&config(spec.name), &hello(), AccessLevel::Full).unwrap();
+            assert!(command.env.contains(&(DEPTH_ENV, "1")), "{}", spec.name);
+        }
+        let grok = build_command(&config("grok"), &hello(), AccessLevel::Full).unwrap();
+        assert!(grok.env.contains(&("GROK_CLAUDE_MCPS_ENABLED", "false")));
     }
 
     #[test]
     fn test_all_backend_specs_returns_all() {
         let specs = all_backend_specs();
         assert_eq!(specs.len(), BACKEND_SPECS.len());
+        assert_eq!(specs[0], ("gemini", "Gemini CLI", Some("GEMINI_API_KEY")));
     }
 
     #[test]

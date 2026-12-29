@@ -1,240 +1,363 @@
-//! Per-backend structured output parsers.
-//!
-//! Each AI CLI backend produces output in a different format when structured
-//! output flags are enabled. These parsers extract metadata (session IDs,
-//! token counts, tool usage) from the raw output, falling back to raw text
-//! when parsing fails.
+//! Reads each CLI's output into one common shape.
 
-use serde::{Deserialize, Serialize};
+use schemars::JsonSchema;
+use serde::Serialize;
+use serde_json::Value;
 
-/// Parsed output from a backend CLI invocation.
-#[derive(Debug, Clone, Serialize)]
+use super::backends::Backend;
+
+/// What a backend's output says about the run.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ParsedOutput {
-    /// Final response text (extracted from structured output, or raw text).
-    pub result: String,
-    /// Backend session/thread ID for multi-turn continuation.
+    /// The final answer. May hold a partial answer when `error` is set.
+    pub text: String,
+    /// The failure the backend reported, if any.
+    pub error: Option<String>,
+    /// Set when the output is not what a finished run prints.
+    pub problem: Option<&'static str>,
     pub session_id: Option<String>,
-    /// Token usage statistics.
+    pub model: Option<String>,
     pub usage: Option<TokenUsage>,
-    /// Tools the backend invoked during this request.
+    pub cost_usd: Option<f64>,
     pub tool_usage: Vec<ToolUsageEntry>,
-    /// Whether JSON parsing succeeded (false = raw text fallback).
-    pub is_structured: bool,
 }
 
-/// Token usage statistics from a backend response.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Tokens used by one call.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, JsonSchema)]
 pub struct TokenUsage {
-    pub input_tokens: Option<u64>,
-    pub output_tokens: Option<u64>,
+    /// All input tokens, including cached ones.
+    pub input_tokens: u64,
+    /// Input tokens served from the provider's cache.
+    pub cached_input_tokens: u64,
+    pub output_tokens: u64,
 }
 
-/// A single tool invocation recorded by the backend.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A tool the backend used while answering.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct ToolUsageEntry {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub input: Option<serde_json::Value>,
+    pub input: Option<Value>,
 }
 
-/// Top-level dispatch: parse output based on backend name.
-pub fn parse_output(backend_name: &str, raw: &str) -> ParsedOutput {
-    match backend_name {
-        "claude" => parse_claude_output(raw),
-        "codex" => parse_codex_output(raw),
-        "gemini" => parse_gemini_output(raw),
-        _ => parse_raw_output(raw),
+/// Parse a finished run. `resumed` says whether it continued a session.
+pub fn parse_output(backend: Backend, stdout: &str, stderr: &str, resumed: bool) -> ParsedOutput {
+    match backend {
+        Backend::Claude | Backend::Grok => parse_messages_stream(stdout, resumed),
+        Backend::Codex => parse_codex(stdout),
+        Backend::Gemini => parse_gemini(stdout, stderr),
+        Backend::Ollama => parse_ollama(stdout),
     }
 }
 
-/// Parse Claude CLI stream-json output (NDJSON).
-///
-/// Expected line types:
-/// - `{"type":"system","session_id":"..."}` — session metadata
-/// - `{"type":"result","result":"...","usage":{...}}` — final result
-/// - `{"type":"assistant","message":{"content":[{"type":"tool_use","name":"...","input":{...}}]}}` — tool calls
-fn parse_claude_output(raw: &str) -> ParsedOutput {
-    let mut session_id: Option<String> = None;
-    let mut result_text = String::new();
-    let mut usage: Option<TokenUsage> = None;
-    let mut tool_usage = Vec::new();
-    let mut any_parsed = false;
+/// The JSON objects in a stream with one per line. Other lines are skipped.
+fn json_lines(raw: &str) -> impl Iterator<Item = Value> + '_ {
+    raw.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .filter(Value::is_object)
+}
 
-    for line in raw.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
+fn str_at<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn u64_at(value: &Value, pointer: &str) -> u64 {
+    value.pointer(pointer).and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// Usage of zero tokens means the backend did not know.
+fn known(usage: TokenUsage) -> Option<TokenUsage> {
+    (usage != TokenUsage::default()).then_some(usage)
+}
+
+/// Parse Claude's `stream-json`, which Grok's `streaming-messages-json` copies.
+fn parse_messages_stream(raw: &str, resumed: bool) -> ParsedOutput {
+    let mut out = ParsedOutput::default();
+    let mut last_message = String::new();
+    let mut finished = false;
+
+    for event in json_lines(raw) {
+        if let Some(id) = str_at(&event, "/session_id") {
+            out.session_id = Some(id.to_string());
         }
-
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        any_parsed = true;
-
-        match val.get("type").and_then(|t| t.as_str()) {
+        match str_at(&event, "/type") {
             Some("system") => {
-                if let Some(sid) = val.get("session_id").and_then(|s| s.as_str()) {
-                    session_id = Some(sid.to_string());
-                }
-            }
-            Some("result") => {
-                if let Some(r) = val.get("result").and_then(|r| r.as_str()) {
-                    result_text = r.to_string();
-                }
-                // Extract usage from result message
-                if let Some(u) = val.get("usage") {
-                    usage = Some(TokenUsage {
-                        input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()),
-                        output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()),
-                    });
+                if let Some(model) = str_at(&event, "/model").filter(|m| *m != "unknown") {
+                    out.model = Some(model.to_string());
                 }
             }
             Some("assistant") => {
-                // Extract tool_use entries from assistant message content
-                if let Some(content) = val
-                    .get("message")
-                    .and_then(|m| m.get("content"))
-                    .and_then(|c| c.as_array())
-                {
-                    for block in content {
-                        if block.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
-                            if let Some(name) = block.get("name").and_then(|n| n.as_str()) {
-                                tool_usage.push(ToolUsageEntry {
+                let blocks = event
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten();
+                let mut text = Vec::new();
+                for block in blocks {
+                    match str_at(block, "/type") {
+                        Some("text") => text.extend(str_at(block, "/text")),
+                        Some("tool_use") => {
+                            if let Some(name) = str_at(block, "/name") {
+                                out.tool_usage.push(ToolUsageEntry {
                                     name: name.to_string(),
                                     input: block.get("input").cloned(),
                                 });
                             }
                         }
+                        _ => {}
                     }
                 }
+                // Messages with a parent come from subagents.
+                if !text.is_empty() && str_at(&event, "/parent_tool_use_id").is_none() {
+                    last_message = text.join("\n");
+                }
+            }
+            Some("result") => {
+                finished = true;
+                read_messages_result(&event, resumed, &mut out);
             }
             _ => {}
         }
     }
 
-    if !any_parsed {
-        return parse_raw_output(raw);
+    if !finished {
+        out.problem = Some("the output ended without a result");
+    }
+    if (out.error.is_some() || !finished) && out.text.is_empty() {
+        // Claude also reports an API error as if it were the last message.
+        if out.error.as_deref() != Some(last_message.as_str()) {
+            out.text = last_message;
+        }
+    }
+    out
+}
+
+fn read_messages_result(event: &Value, resumed: bool, out: &mut ParsedOutput) {
+    let subtype = str_at(event, "/subtype").unwrap_or("success");
+    let result = str_at(event, "/result").unwrap_or_default();
+    // A failed API request has subtype "success", with is_error set and the
+    // error in `result`. Other failures have no `result`.
+    if event.get("is_error").and_then(Value::as_bool) == Some(true) || subtype != "success" {
+        let errors: Vec<&str> = event
+            .get("errors")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        out.text = String::new();
+        out.error = Some(if !errors.is_empty() {
+            errors.join("\n")
+        } else if !result.is_empty() {
+            result.to_string()
+        } else {
+            subtype.to_string()
+        });
+    } else {
+        out.text = result.to_string();
+        out.error = None;
     }
 
-    // If no result line was found, collect any non-JSON text as the result
-    if result_text.is_empty() {
-        result_text = raw
-            .lines()
-            .filter(|l| serde_json::from_str::<serde_json::Value>(l.trim()).is_err())
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
-
-    ParsedOutput {
-        result: result_text,
-        session_id,
-        usage,
-        tool_usage,
-        is_structured: true,
+    // A resumed run reports totals for the whole conversation. The per-model
+    // breakdown since the last result covers just this one.
+    if let Some(models) = event
+        .get("model_usage_since_last_result")
+        .and_then(Value::as_object)
+    {
+        let mut usage = out.usage.take().unwrap_or_default();
+        let mut cost = out.cost_usd.unwrap_or(0.0);
+        for model in models.values() {
+            let cached = u64_at(model, "/cacheReadInputTokens");
+            usage.cached_input_tokens += cached;
+            usage.input_tokens +=
+                u64_at(model, "/inputTokens") + u64_at(model, "/cacheCreationInputTokens") + cached;
+            usage.output_tokens += u64_at(model, "/outputTokens");
+            cost += model.get("costUSD").and_then(Value::as_f64).unwrap_or(0.0);
+        }
+        out.usage = known(usage);
+        out.cost_usd = Some(cost).filter(|cost| *cost > 0.0);
+    } else {
+        let cached = u64_at(event, "/usage/cache_read_input_tokens");
+        out.usage = known(TokenUsage {
+            input_tokens: u64_at(event, "/usage/input_tokens")
+                + u64_at(event, "/usage/cache_creation_input_tokens")
+                + cached,
+            cached_input_tokens: cached,
+            output_tokens: u64_at(event, "/usage/output_tokens"),
+        });
+        out.cost_usd = event
+            .get("total_cost_usd")
+            .and_then(Value::as_f64)
+            .filter(|cost| *cost > 0.0 && !resumed);
     }
 }
 
-/// Parse Codex CLI NDJSON output.
-///
-/// Expected line types:
-/// - `{"type":"thread.started","thread_id":"..."}` — thread metadata
-/// - `{"type":"item.completed","item":{"type":"agent_message","text":"..."}}` — response
-/// - `{"type":"turn.completed","usage":{"input_tokens":...,"output_tokens":...}}` — usage
-fn parse_codex_output(raw: &str) -> ParsedOutput {
-    let mut thread_id: Option<String> = None;
-    let mut last_assistant_msg = String::new();
-    let mut usage: Option<TokenUsage> = None;
-    let mut any_parsed = false;
+/// Parse the events of `codex exec --json`.
+fn parse_codex(raw: &str) -> ParsedOutput {
+    let mut out = ParsedOutput::default();
+    let mut completed = false;
 
-    for line in raw.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        any_parsed = true;
-
-        match val.get("type").and_then(|t| t.as_str()) {
+    for event in json_lines(raw) {
+        match str_at(&event, "/type") {
             Some("thread.started") => {
-                if let Some(tid) = val.get("thread_id").and_then(|s| s.as_str()) {
-                    thread_id = Some(tid.to_string());
-                }
+                out.session_id = str_at(&event, "/thread_id").map(str::to_string);
             }
-            Some("item.completed") => {
-                // {"type":"item.completed","item":{"type":"agent_message","text":"..."}}
-                if let Some(item) = val.get("item") {
-                    if item.get("type").and_then(|t| t.as_str()) == Some("agent_message") {
-                        if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
-                            last_assistant_msg = text.to_string();
-                        }
-                    }
+            Some("item.completed") => match str_at(&event, "/item/type") {
+                Some("agent_message") => {
+                    out.text = str_at(&event, "/item/text").unwrap_or_default().to_string();
                 }
-            }
+                Some("command_execution") => out.tool_usage.push(ToolUsageEntry {
+                    name: "shell".to_string(),
+                    input: event.pointer("/item/command").cloned(),
+                }),
+                Some("mcp_tool_call") => out.tool_usage.push(ToolUsageEntry {
+                    name: [str_at(&event, "/item/server"), str_at(&event, "/item/tool")]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join("."),
+                    input: event.pointer("/item/arguments").cloned(),
+                }),
+                Some("web_search") => out.tool_usage.push(ToolUsageEntry {
+                    name: "web_search".to_string(),
+                    input: event.pointer("/item/query").cloned(),
+                }),
+                Some("file_change") => out.tool_usage.push(ToolUsageEntry {
+                    name: "file_change".to_string(),
+                    input: event.pointer("/item/changes").cloned(),
+                }),
+                // Items of type "error" are warnings about the setup.
+                _ => {}
+            },
             Some("turn.completed") => {
-                // {"type":"turn.completed","usage":{"input_tokens":...,"output_tokens":...}}
-                if let Some(u) = val.get("usage") {
-                    usage = Some(TokenUsage {
-                        input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()),
-                        output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()),
-                    });
-                }
+                completed = true;
+                // Codex reports lost connections as errors, then retries.
+                out.error = None;
+                out.usage = known(TokenUsage {
+                    input_tokens: u64_at(&event, "/usage/input_tokens"),
+                    cached_input_tokens: u64_at(&event, "/usage/cached_input_tokens"),
+                    output_tokens: u64_at(&event, "/usage/output_tokens"),
+                });
+            }
+            Some("turn.failed") => {
+                completed = false;
+                out.error = str_at(&event, "/error/message")
+                    .map(unwrap_api_error)
+                    .or(out.error);
+            }
+            Some("error") => {
+                out.error = str_at(&event, "/message").map(unwrap_api_error);
             }
             _ => {}
         }
     }
 
-    if !any_parsed {
-        return parse_raw_output(raw);
+    if !completed && out.error.is_none() {
+        out.problem = Some("the output ended before the turn completed");
+    }
+    out
+}
+
+/// Codex sometimes passes on an API error as raw JSON. Take the message out.
+fn unwrap_api_error(message: &str) -> String {
+    serde_json::from_str::<Value>(message)
+        .ok()
+        .and_then(|error| {
+            ["/error/message", "/message", "/detail"]
+                .iter()
+                .find_map(|path| str_at(&error, path).map(str::to_string))
+        })
+        .unwrap_or_else(|| message.to_string())
+}
+
+/// Parse Gemini's single JSON object, which goes to stderr when it fails.
+fn parse_gemini(stdout: &str, stderr: &str) -> ParsedOutput {
+    let Some(report) = gemini_report(stdout).or_else(|| gemini_report(stderr)) else {
+        return ParsedOutput {
+            text: stdout.trim().to_string(),
+            problem: Some("the output was not the expected JSON"),
+            ..Default::default()
+        };
+    };
+
+    let error = report.get("error").filter(|e| !e.is_null()).map(|error| {
+        str_at(error, "/message")
+            .map(str::to_string)
+            .unwrap_or_else(|| error.to_string())
+    });
+    let mut usage = TokenUsage::default();
+    let mut model: Option<(&String, u64)> = None;
+    let models = report.pointer("/stats/models").and_then(Value::as_object);
+    for (name, stats) in models.into_iter().flatten() {
+        usage.input_tokens += u64_at(stats, "/tokens/prompt");
+        usage.cached_input_tokens += u64_at(stats, "/tokens/cached");
+        usage.output_tokens +=
+            u64_at(stats, "/tokens/candidates") + u64_at(stats, "/tokens/thoughts");
+        // Smaller models do side jobs such as routing. Name the main one.
+        let requests = u64_at(stats, "/roles/main/totalRequests");
+        if requests > 0 && model.is_none_or(|(_, most)| requests > most) {
+            model = Some((name, requests));
+        }
+    }
+    let mut tool_usage = Vec::new();
+    let tools = report
+        .pointer("/stats/tools/byName")
+        .and_then(Value::as_object);
+    for (name, stats) in tools.into_iter().flatten() {
+        for _ in 0..u64_at(stats, "/count").min(1000) {
+            tool_usage.push(ToolUsageEntry {
+                name: name.clone(),
+                input: None,
+            });
+        }
     }
 
     ParsedOutput {
-        result: last_assistant_msg,
-        session_id: thread_id,
-        usage,
-        tool_usage: Vec::new(),
-        is_structured: true,
+        text: str_at(&report, "/response").unwrap_or_default().to_string(),
+        error,
+        session_id: str_at(&report, "/session_id").map(str::to_string),
+        model: model.map(|(name, _)| name.clone()),
+        usage: known(usage),
+        tool_usage,
+        ..Default::default()
     }
 }
 
-/// Parse Gemini CLI JSON output (single JSON object).
-fn parse_gemini_output(raw: &str) -> ParsedOutput {
-    let trimmed = raw.trim();
+/// Find Gemini's report in `raw`, which may hold log lines and other JSON.
+fn gemini_report(raw: &str) -> Option<Value> {
+    let mut offset = 0;
+    for line in raw.split_inclusive('\n') {
+        if line.starts_with('{') {
+            let mut values = serde_json::Deserializer::from_str(&raw[offset..]).into_iter();
+            if let Some(Ok(value)) = values.next() {
+                let value: Value = value;
+                if value.get("response").or(value.get("error")).is_some() {
+                    return Some(value);
+                }
+            }
+        }
+        offset += line.len();
+    }
+    None
+}
 
-    // Try to parse as a single JSON object
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        // Gemini may return response text in various fields
-        let result = val
-            .get("response")
-            .and_then(|r| r.as_str())
-            .or_else(|| val.get("text").and_then(|t| t.as_str()))
-            .or_else(|| val.get("result").and_then(|r| r.as_str()))
-            .unwrap_or("")
-            .to_string();
-
+/// Ollama prints just the answer.
+fn parse_ollama(stdout: &str) -> ParsedOutput {
+    let text = stdout.trim().to_string();
+    // This one failure is printed as if it were an answer, with exit code 0.
+    if text.starts_with("You need to be signed in to Ollama") {
         return ParsedOutput {
-            result,
-            session_id: None, // Gemini uses index-based resume, not ID-based
-            usage: None,
-            tool_usage: Vec::new(),
-            is_structured: true,
+            error: Some(text),
+            ..Default::default()
         };
     }
-
-    // Fallback to raw text
-    parse_raw_output(raw)
-}
-
-/// Fallback parser: wraps raw text with `is_structured: false`.
-fn parse_raw_output(raw: &str) -> ParsedOutput {
     ParsedOutput {
-        result: raw.to_string(),
-        session_id: None,
-        usage: None,
-        tool_usage: Vec::new(),
-        is_structured: false,
+        problem: text.is_empty().then_some("the model returned no text"),
+        text,
+        ..Default::default()
     }
 }
 
@@ -242,172 +365,156 @@ fn parse_raw_output(raw: &str) -> ParsedOutput {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_parse_claude_output_full() {
-        let raw = r#"{"type":"system","session_id":"sess-abc-123","tool_event":"init"}
-{"type":"assistant","message":{"content":[{"type":"text","text":"Let me check..."},{"type":"tool_use","id":"tu_1","name":"Read","input":{"path":"/tmp/test.rs"}}]}}
-{"type":"result","result":"The file contains a Rust function.","usage":{"input_tokens":150,"output_tokens":42}}"#;
-
-        let parsed = parse_claude_output(raw);
-        assert!(parsed.is_structured);
-        assert_eq!(parsed.session_id.as_deref(), Some("sess-abc-123"));
-        assert_eq!(parsed.result, "The file contains a Rust function.");
-        assert_eq!(parsed.usage.as_ref().unwrap().input_tokens, Some(150));
-        assert_eq!(parsed.usage.as_ref().unwrap().output_tokens, Some(42));
-        assert_eq!(parsed.tool_usage.len(), 1);
-        assert_eq!(parsed.tool_usage[0].name, "Read");
-    }
-
-    #[test]
-    fn test_parse_claude_output_no_result_line() {
-        // If there's no result line, non-JSON text is collected
-        let raw = r#"{"type":"system","session_id":"sess-xyz"}
-This is plain text output
-from the assistant"#;
-
-        let parsed = parse_claude_output(raw);
-        assert!(parsed.is_structured);
-        assert_eq!(parsed.session_id.as_deref(), Some("sess-xyz"));
-        assert!(parsed.result.contains("This is plain text output"));
-    }
-
-    #[test]
-    fn test_parse_claude_output_invalid_json_fallback() {
-        let raw = "Just plain text, no JSON at all.";
-        let parsed = parse_claude_output(raw);
-        assert!(!parsed.is_structured);
-        assert_eq!(parsed.result, raw);
-    }
-
-    #[test]
-    fn test_parse_codex_output_full() {
-        let raw = r#"{"type":"thread.started","thread_id":"thread-xyz-789"}
-{"type":"turn.started"}
-{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Hello, world!"}}
-{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":50,"output_tokens":25}}"#;
-
-        let parsed = parse_codex_output(raw);
-        assert!(parsed.is_structured);
-        assert_eq!(parsed.session_id.as_deref(), Some("thread-xyz-789"));
-        assert_eq!(parsed.result, "Hello, world!");
-        assert_eq!(parsed.usage.as_ref().unwrap().input_tokens, Some(100));
-        assert_eq!(parsed.usage.as_ref().unwrap().output_tokens, Some(25));
-    }
-
-    #[test]
-    fn test_parse_codex_output_turn_completed_usage() {
-        let raw = r#"{"type":"thread.started","thread_id":"t-1"}
-{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Done."}}
-{"type":"turn.completed","usage":{"input_tokens":50,"output_tokens":10}}"#;
-
-        let parsed = parse_codex_output(raw);
-        assert!(parsed.is_structured);
-        assert_eq!(parsed.usage.as_ref().unwrap().input_tokens, Some(50));
-        assert_eq!(parsed.usage.as_ref().unwrap().output_tokens, Some(10));
-    }
-
-    #[test]
-    fn test_parse_codex_output_invalid_json_fallback() {
-        let raw = "Raw codex output without JSON";
-        let parsed = parse_codex_output(raw);
-        assert!(!parsed.is_structured);
-        assert_eq!(parsed.result, raw);
-    }
-
-    #[test]
-    fn test_parse_gemini_output_json() {
-        let raw = r#"{"response": "The answer is 42.", "model": "gemini-2.5-pro"}"#;
-        let parsed = parse_gemini_output(raw);
-        assert!(parsed.is_structured);
-        assert_eq!(parsed.result, "The answer is 42.");
-        assert!(parsed.session_id.is_none());
-    }
-
-    #[test]
-    fn test_parse_gemini_output_text_field() {
-        let raw = r#"{"text": "Some text response"}"#;
-        let parsed = parse_gemini_output(raw);
-        assert!(parsed.is_structured);
-        assert_eq!(parsed.result, "Some text response");
-    }
-
-    #[test]
-    fn test_parse_gemini_output_raw_fallback() {
-        let raw = "Just plain gemini output";
-        let parsed = parse_gemini_output(raw);
-        assert!(!parsed.is_structured);
-        assert_eq!(parsed.result, raw);
-    }
-
-    #[test]
-    fn test_parse_raw_output() {
-        let raw = "Hello, I am raw output from grok.";
-        let parsed = parse_raw_output(raw);
-        assert!(!parsed.is_structured);
-        assert_eq!(parsed.result, raw);
-        assert!(parsed.session_id.is_none());
-        assert!(parsed.usage.is_none());
-        assert!(parsed.tool_usage.is_empty());
-    }
-
-    #[test]
-    fn test_parse_output_dispatch() {
-        let raw = r#"{"type":"system","session_id":"s1"}
-{"type":"result","result":"ok"}"#;
-
-        let parsed = parse_output("claude", raw);
-        assert!(parsed.is_structured);
-        assert_eq!(parsed.session_id.as_deref(), Some("s1"));
-
-        let parsed = parse_output("grok", "hello");
-        assert!(!parsed.is_structured);
-        assert_eq!(parsed.result, "hello");
-
-        let parsed = parse_output("ollama", "hi");
-        assert!(!parsed.is_structured);
-    }
-
-    #[test]
-    fn test_parse_claude_empty_lines_skipped() {
-        let raw = r#"
-{"type":"system","session_id":"s2"}
-
-{"type":"result","result":"done"}
-"#;
-        let parsed = parse_claude_output(raw);
-        assert!(parsed.is_structured);
-        assert_eq!(parsed.session_id.as_deref(), Some("s2"));
-        assert_eq!(parsed.result, "done");
-    }
-
-    #[test]
-    fn test_parse_codex_multiple_items() {
-        // Should use the last agent_message item
-        let raw = r#"{"type":"thread.started","thread_id":"t-1"}
-{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"First response"}}
-{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"Final response"}}"#;
-
-        let parsed = parse_codex_output(raw);
-        assert_eq!(parsed.result, "Final response");
-    }
-
-    #[test]
-    fn test_parsed_output_serializes() {
-        let parsed = ParsedOutput {
-            result: "test".to_string(),
-            session_id: Some("s1".to_string()),
-            usage: Some(TokenUsage {
-                input_tokens: Some(10),
-                output_tokens: Some(5),
-            }),
-            tool_usage: vec![ToolUsageEntry {
-                name: "Read".to_string(),
-                input: None,
-            }],
-            is_structured: true,
+    macro_rules! fixture {
+        ($name:literal) => {
+            include_str!(concat!("../../../tests/fixtures/bridge/", $name))
         };
-        let json = serde_json::to_string(&parsed).unwrap();
-        assert!(json.contains("\"session_id\":\"s1\""));
-        assert!(json.contains("\"input_tokens\":10"));
+    }
+
+    const SESSION: Option<&str> = Some("00000000-0000-4000-8000-000000000003");
+
+    fn parse(backend: Backend, stdout: &str) -> ParsedOutput {
+        parse_output(backend, stdout, "", false)
+    }
+
+    fn usage(input: u64, cached: u64, output: u64) -> Option<TokenUsage> {
+        Some(TokenUsage {
+            input_tokens: input,
+            cached_input_tokens: cached,
+            output_tokens: output,
+        })
+    }
+
+    #[test]
+    fn claude_success() {
+        let out = parse(Backend::Claude, fixture!("claude-success.jsonl"));
+        assert_eq!(out.text, "ok");
+        assert_eq!(out.error, None);
+        assert_eq!(out.session_id.as_deref(), SESSION);
+        assert_eq!(out.model.as_deref(), Some("claude-opus-5-6"));
+        assert_eq!(out.usage, usage(36_069, 14_005, 4));
+        assert_eq!(out.cost_usd, Some(0.179385));
+    }
+
+    #[test]
+    fn claude_resumed_run_reports_only_its_own_cost() {
+        let raw = fixture!("claude-resumed.jsonl");
+        let out = parse_output(Backend::Claude, raw, "", true);
+        assert_eq!(out.text, "ok");
+        assert_eq!(out.usage, usage(37_251, 36_067, 4));
+        let cost = out.cost_usd.unwrap();
+        assert!((cost - 0.0167574).abs() < 1e-9, "{cost}");
+
+        // Without the breakdown, the cumulative total would be misleading.
+        let raw = raw.replace("model_usage_since_last_result", "other");
+        assert_eq!(parse_output(Backend::Claude, &raw, "", true).cost_usd, None);
+    }
+
+    #[test]
+    fn claude_api_error_is_not_an_answer() {
+        let raw = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"API Error: 401"}]},"parent_tool_use_id":null}
+{"type":"result","subtype":"success","is_error":true,"result":"API Error: 401","session_id":"s"}"#;
+        let out = parse(Backend::Claude, raw);
+        assert_eq!(out.error.as_deref(), Some("API Error: 401"));
+        assert_eq!(out.text, "");
+    }
+
+    #[test]
+    fn claude_failure_without_result_keeps_the_partial_answer() {
+        let raw = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"so far"},{"type":"tool_use","name":"Read","input":{"file_path":"a"}}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"from a subagent"}]},"parent_tool_use_id":"t1"}
+{"type":"result","subtype":"error_max_turns","is_error":false,"session_id":"s"}"#;
+        let out = parse(Backend::Claude, raw);
+        assert_eq!(out.error.as_deref(), Some("error_max_turns"));
+        assert_eq!(out.text, "so far");
+        assert_eq!(out.tool_usage.len(), 1);
+        assert_eq!(out.tool_usage[0].name, "Read");
+    }
+
+    #[test]
+    fn unfinished_streams_are_errors() {
+        for backend in [Backend::Claude, Backend::Grok, Backend::Codex] {
+            let out = parse(backend, "{\"type\":\"system\"}\n{\"type\":\"resu");
+            assert!(out.problem.unwrap().contains("ended"), "{backend:?}");
+        }
+    }
+
+    #[test]
+    fn grok_not_signed_in() {
+        let out = parse(Backend::Grok, fixture!("grok-not-signed-in.jsonl"));
+        assert!(out.error.unwrap().starts_with("Not signed in."));
+        assert_eq!((out.session_id, out.model, out.usage), (None, None, None));
+        assert_eq!(out.cost_usd, None);
+    }
+
+    #[test]
+    fn codex_turn_failure() {
+        let out = parse(Backend::Codex, fixture!("codex-turn-failed.jsonl"));
+        let error = out.error.unwrap();
+        assert!(error.contains("model is not supported"), "{error}");
+        assert_eq!(out.text, "");
+        assert!(out.session_id.is_some());
+    }
+
+    #[test]
+    fn codex_success_after_reconnecting() {
+        let raw = r#"{"type":"thread.started","thread_id":"t1"}
+{"type":"error","message":"Reconnecting... 1/5"}
+{"type":"item.completed","item":{"id":"i0","type":"command_execution","command":"ls","aggregated_output":"","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"first"}}
+{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"final"}}
+{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":40,"output_tokens":5}}"#;
+        let out = parse(Backend::Codex, raw);
+        assert_eq!((out.text.as_str(), out.error), ("final", None));
+        assert_eq!(out.session_id.as_deref(), Some("t1"));
+        assert_eq!(out.usage, usage(100, 40, 5));
+        assert_eq!(out.tool_usage[0].name, "shell");
+    }
+
+    #[test]
+    fn codex_error_json_is_unwrapped() {
+        let raw = r#"{"type":"turn.failed","error":{"message":"{\"error\":{\"message\":\"no such model\"}}"}}"#;
+        let out = parse(Backend::Codex, raw);
+        assert_eq!(out.error.as_deref(), Some("no such model"));
+    }
+
+    #[test]
+    fn gemini_success() {
+        let out = parse(Backend::Gemini, fixture!("gemini-success.json"));
+        assert_eq!((out.text.as_str(), out.error), ("ok done", None));
+        assert!(out.session_id.is_some());
+        assert_eq!(
+            out.model.as_deref(),
+            Some("gemini-3.1-pro-preview-customtools")
+        );
+        assert_eq!(out.usage, usage(420, 20, 22));
+        assert!(out.tool_usage.iter().any(|tool| tool.name == "read_file"));
+    }
+
+    #[test]
+    fn gemini_reports_errors_on_stderr() {
+        let stderr = format!(
+            "Warning: something\n{{\"model\":\"m\"}}\n{}",
+            fixture!("gemini-no-auth.stderr.txt")
+        );
+        let out = parse_output(Backend::Gemini, "", &stderr, false);
+        assert!(out.error.unwrap().contains("Please set an Auth method"));
+        let out = parse(Backend::Gemini, "plain text");
+        assert!(out.problem.unwrap().contains("not the expected JSON"));
+        assert_eq!(out.text, "plain text");
+    }
+
+    #[test]
+    fn ollama_text() {
+        let out = parse(Backend::Ollama, "hello\n\n");
+        assert_eq!((out.text.as_str(), out.error), ("hello", None));
+        for raw in [
+            "",
+            "You need to be signed in to Ollama to run Cloud models.\n",
+        ] {
+            let out = parse(Backend::Ollama, raw);
+            assert!(out.error.is_some() || out.problem.is_some());
+            assert_eq!(out.text, "");
+        }
     }
 }

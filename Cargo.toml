@@ -23,7 +23,7 @@ regex = "1.0"
 toml_edit = "0.22"
 semver = "1.0"
 which = "7"
-rmcp = { version = "0.16", features = ["server", "transport-io"] }
+rmcp = { version = "3.17.1", default-features = false, features = ["macros", "server", "transport-io"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

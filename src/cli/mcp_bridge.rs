@@ -1,10 +1,13 @@
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
 
 use crate::config;
-use crate::mcp::bridge::backends::discover_backends;
-use crate::mcp::bridge::registry::TaskRegistry;
-use crate::mcp::bridge::server::start_bridge;
+use crate::config::schema::{AccessLevel, McpBridgeConfig};
+use crate::mcp::bridge::backends::{all_backend_specs, discover_backends};
+use crate::mcp::bridge::paths::Allowlist;
+use crate::mcp::bridge::server::{start_bridge, BridgeOptions};
 use crate::mcp::bridge::tools::Preset;
 
 /// Start an inbuilt MCP bridge server (stdio JSON-RPC 2.0) — no Node.js required.
@@ -12,7 +15,7 @@ use crate::mcp::bridge::tools::Preset;
 #[command(next_help_heading = "Bridge Options")]
 pub struct Args {
     /// Tool preset: minimal, agent, research, full.
-    /// Controls which tool groups are exposed via tools/list.
+    /// Controls which tools clients can see and call.
     #[arg(long)]
     pub preset: Option<String>,
 
@@ -21,8 +24,12 @@ pub struct Args {
     #[arg(long, value_delimiter = ',')]
     pub backends: Option<Vec<String>>,
 
+    /// What backends may do on this machine (default: read-only).
+    #[arg(long, value_enum)]
+    pub access: Option<AccessLevel>,
+
     /// Per-task timeout in seconds.
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub timeout: Option<u64>,
 
     /// Logging verbosity for stderr: off, error, warn, info, debug, trace
@@ -30,8 +37,9 @@ pub struct Args {
     #[arg(long)]
     pub log_level: Option<String>,
 
-    /// Restrict file-reading tools (research, analyze_code) to paths under
-    /// these directories. Comma-separated. Omit to allow all paths.
+    /// Restrict the files that research and analyze_code read, and the
+    /// work_dir of tasks, to these directories. Comma-separated; `~` is the
+    /// home directory. Omit to allow all paths.
     #[arg(long, value_delimiter = ',')]
     pub allowed_dirs: Option<Vec<String>>,
 
@@ -76,51 +84,46 @@ pub fn run(args: Args) -> Result<()> {
         .with_env_filter(filter)
         .try_init();
 
-    // Load config if available (non-fatal if missing)
-    let bridge_config = config::discover_config()
-        .ok()
-        .and_then(|path| config::load(path.to_str()).ok())
-        .and_then(|cfg| cfg.mcp_bridge);
+    // Rust programs normally ignore SIGPIPE, but main() restores the default
+    // so that `great ... | head` ends quietly. Here it would kill the bridge
+    // whenever a backend exits without reading its whole prompt.
+    #[cfg(unix)]
+    // SAFETY: SIG_IGN installs no handler, and no other thread is running yet.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+
+    let config = load_config()?;
 
     // Merge config with CLI args (CLI args win via Option — no sentinel values)
     let backend_filter: Vec<String> = args
         .backends
-        .or_else(|| bridge_config.as_ref().and_then(|c| c.backends.clone()))
-        .unwrap_or_default();
-
-    let default_backend = bridge_config
-        .as_ref()
-        .and_then(|c| c.default_backend.clone());
-
-    let timeout_secs = args
-        .timeout
-        .or_else(|| bridge_config.as_ref().and_then(|c| c.timeout_secs))
-        .unwrap_or(300);
+        .or(config.backends.clone())
+        .unwrap_or_default()
+        .iter()
+        .map(|name| name.trim().to_string())
+        .collect();
+    let known = all_backend_specs();
+    for name in &backend_filter {
+        if !known.iter().any(|(known, _, _)| known == name) {
+            tracing::warn!("unknown backend '{name}' ignored");
+        }
+    }
 
     let preset_str = args
         .preset
-        .or_else(|| bridge_config.as_ref().and_then(|c| c.preset.clone()))
+        .or(config.preset.clone())
         .unwrap_or_else(|| "agent".to_string());
-
     let preset = Preset::from_str(&preset_str).context(format!(
         "invalid preset '{}' — use: minimal, agent, research, full",
         preset_str
     ))?;
 
-    let auto_approve = bridge_config
-        .as_ref()
-        .and_then(|c| c.auto_approve)
-        .unwrap_or(true);
-
-    let allowed_dirs_raw: Option<Vec<String>> = args
-        .allowed_dirs
-        .or_else(|| bridge_config.as_ref().and_then(|c| c.allowed_dirs.clone()));
-
-    let allowed_dirs = allowed_dirs_raw.map(|dirs| {
-        dirs.into_iter()
-            .map(std::path::PathBuf::from)
-            .collect::<Vec<_>>()
-    });
+    let allowlist = Allowlist::resolve(
+        args.allowed_dirs
+            .as_deref()
+            .or(config.allowed_dirs.as_deref()),
+    )?;
 
     // Discover backends
     let backends = discover_backends(&backend_filter);
@@ -129,34 +132,42 @@ pub fn run(args: Args) -> Result<()> {
             "No AI CLI backends found on PATH; bridge starting in degraded mode. \
              Install at least one of: gemini, codex, claude, grok, ollama"
         );
-    } else {
-        tracing::info!(
-            "Discovered backends: {}",
-            backends
-                .iter()
-                .map(|b| b.name)
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+    } else if let Some(default) = &config.default_backend {
+        if !backends.iter().any(|b| b.name == default) {
+            tracing::warn!(
+                "default-backend '{default}' is not available; \
+                 tool calls must name a backend"
+            );
+        }
     }
 
-    let cleanup_ttl_secs = bridge_config
-        .as_ref()
-        .and_then(|c| c.cleanup_ttl_secs)
-        .unwrap_or(30 * 60);
-
-    // Create registry and start the server
-    let registry = TaskRegistry::new(timeout_secs, auto_approve)
-        .with_cleanup_ttl(std::time::Duration::from_secs(cleanup_ttl_secs));
+    let options = BridgeOptions {
+        backends,
+        default_backend: config.default_backend.clone(),
+        preset,
+        access: args.access.or(config.access_level()).unwrap_or_default(),
+        allowlist,
+        timeout: Duration::from_secs(args.timeout.or(config.timeout_secs).unwrap_or(300)),
+        cleanup_ttl: Duration::from_secs(config.cleanup_ttl_secs.unwrap_or(30 * 60)),
+    };
 
     // Build and run the tokio runtime (third-site pattern, same as update.rs)
     let rt = tokio::runtime::Runtime::new().context("failed to create tokio runtime")?;
-    rt.block_on(start_bridge(
-        backends,
-        default_backend,
-        registry,
-        preset,
-        allowed_dirs,
-        auto_approve,
-    ))
+    let result = rt.block_on(start_bridge(options));
+    // A pending read of stdin cannot be cancelled, so do not wait for it.
+    rt.shutdown_background();
+    result
+}
+
+/// Read the `[mcp-bridge]` section of the nearest `great.toml`, if there is one.
+///
+/// A file that exists but cannot be used is an error: carrying on without it
+/// would drop the restrictions it sets.
+fn load_config() -> Result<McpBridgeConfig> {
+    let Ok(path) = config::discover_config() else {
+        return Ok(McpBridgeConfig::default());
+    };
+    let config = config::load(path.to_str())
+        .with_context(|| format!("cannot start the bridge with {}", path.display()))?;
+    Ok(config.mcp_bridge.unwrap_or_default())
 }

@@ -1,465 +1,269 @@
+//! Background tasks: backend calls that outlive the request that began them.
+
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use tokio::process::Command;
-use tokio::sync::Mutex;
+use schemars::JsonSchema;
+use serde::Serialize;
+use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::backends::{build_command_args, BackendConfig};
-use super::parsers::{parse_output, ParsedOutput};
+use super::outcome::{millis, BackendReply, Call, Outcome, Status};
 
-/// The lifecycle state of a background task.
-#[derive(Debug, Clone)]
-pub enum TaskState {
-    Running {
-        pid: u32,
-        started_at: Instant,
-    },
-    Completed {
-        exit_code: i32,
-        stdout: String,
-        stderr: String,
-        duration: Duration,
-        parsed: Option<ParsedOutput>,
-    },
-    Failed {
-        error: String,
-        duration: Duration,
-    },
-    TimedOut {
-        duration: Duration,
-    },
-    Killed,
-}
+/// Characters of the prompt and of an error shown in task lists.
+const PREVIEW_CHARS: usize = 80;
+const ERROR_PREVIEW_CHARS: usize = 200;
 
-/// A non-owning snapshot of a task for reporting.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct TaskSnapshot {
-    pub task_id: String,
-    pub backend: String,
-    pub status: String,
-    pub prompt_preview: String,
-    #[serde(skip)]
-    #[allow(dead_code)] // Planned for MCP client-facing duration reporting.
-    pub started_at: Option<Instant>,
-    pub exit_code: Option<i32>,
-    pub stdout: Option<String>,
-    pub stderr: Option<String>,
-    pub duration_ms: Option<u64>,
-    /// Backend session/thread ID for multi-turn continuation.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-}
-
-/// Internal task handle stored in the registry.
-struct TaskHandle {
-    task_id: String,
-    backend: String,
-    prompt_preview: String,
-    state: TaskState,
-    /// When the task reached a terminal state (for cleanup timing).
-    completed_at: Option<Instant>,
-}
-
-/// Thread-safe registry of spawned backend processes.
-///
-/// All methods take `&self` (shared reference) because internal state is
-/// behind `Arc<Mutex<...>>`.
+/// Tracks background tasks. Cloning shares the same set of tasks.
 #[derive(Clone)]
 pub struct TaskRegistry {
-    tasks: Arc<Mutex<HashMap<String, TaskHandle>>>,
-    pub default_timeout: Duration,
-    pub auto_approve: bool,
-    /// How long to keep terminal-state tasks before cleanup (default: 30 min).
-    pub cleanup_ttl: Duration,
+    tasks: Arc<Mutex<Tasks>>,
+    /// How long to keep finished tasks.
+    cleanup_ttl: Duration,
+}
+
+#[derive(Default)]
+struct Tasks {
+    by_id: HashMap<String, Arc<Task>>,
+    /// Number of tasks ever added; gives lists a stable order.
+    count: u64,
+}
+
+pub struct Task {
+    id: String,
+    order: u64,
+    backend: &'static str,
+    prompt_preview: String,
+    started: Instant,
+    cancel: watch::Sender<bool>,
+    finished: watch::Sender<Option<Finished>>,
+}
+
+#[derive(Clone)]
+struct Finished {
+    outcome: Arc<Outcome>,
+    at: Instant,
+}
+
+/// One entry of a task list. It leaves out the result, which can be long.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TaskSummary {
+    pub task_id: String,
+    pub backend: String,
+    pub status: Status,
+    /// Start of the prompt.
+    pub prompt_preview: String,
+    /// Time taken, or time since the start for a running task.
+    pub duration_ms: u64,
+    /// Length of the result, when finished.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_chars: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Start of the error message, when the task did not complete.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 impl TaskRegistry {
-    pub fn new(timeout_secs: u64, auto_approve: bool) -> Self {
+    pub fn new(cleanup_ttl: Duration) -> Self {
         Self {
-            tasks: Arc::new(Mutex::new(HashMap::new())),
-            default_timeout: Duration::from_secs(timeout_secs),
-            auto_approve,
-            cleanup_ttl: Duration::from_secs(30 * 60),
+            tasks: Arc::default(),
+            cleanup_ttl,
         }
     }
 
-    /// Create a registry with a custom cleanup TTL.
-    pub fn with_cleanup_ttl(mut self, ttl: Duration) -> Self {
-        self.cleanup_ttl = ttl;
-        self
-    }
-
-    /// Spawn a backend CLI process asynchronously. Returns the task ID.
-    ///
-    /// The process is spawned with `kill_on_drop(true)` so that dropping the
-    /// child handle kills the process. A background tokio task collects the
-    /// output and updates the registry.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn spawn_task(
+    /// Follow a started call in the background. Returns the task ID.
+    pub fn track(
         &self,
-        backend: &BackendConfig,
+        backend: &'static str,
         prompt: &str,
-        timeout_override: Option<Duration>,
-        model_override: Option<&str>,
-        system_prompt: Option<&str>,
-        session_id: Option<&str>,
-        work_dir: Option<&str>,
-    ) -> anyhow::Result<String> {
-        let task_id = Uuid::new_v4().to_string();
-        let timeout = timeout_override.unwrap_or(self.default_timeout);
-
-        let cmd_spec = build_command_args(
-            backend,
-            prompt,
-            model_override,
-            system_prompt,
-            self.auto_approve,
-            session_id,
-        );
-
-        let mut cmd = Command::new(&cmd_spec.binary);
-        cmd.args(&cmd_spec.args)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-
-        // Use piped stdin when prompt is delivered via stdin, else null
-        if cmd_spec.stdin_prompt.is_some() {
-            cmd.stdin(std::process::Stdio::piped());
-        } else {
-            cmd.stdin(std::process::Stdio::null());
-        }
-
-        // Set working directory if specified
-        if let Some(dir) = work_dir {
-            cmd.current_dir(dir);
-        }
-
-        // Create new process group on Unix so we can kill the tree
-        #[cfg(unix)]
-        {
-            // SAFETY: setpgid(0, 0) is async-signal-safe (POSIX) and is called
-            // between fork() and exec(). It places the child in its own process
-            // group so that killpg can terminate the entire tree on shutdown.
-            unsafe {
-                cmd.pre_exec(|| {
-                    if libc::setpgid(0, 0) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-        }
-
-        let mut child = cmd.spawn().map_err(|e| {
-            anyhow::anyhow!(
-                "failed to spawn {} ({}): {}",
-                backend.name,
-                cmd_spec.binary,
-                e
-            )
-        })?;
-
-        // Write prompt via stdin if needed, then close
-        if let Some(ref prompt_text) = cmd_spec.stdin_prompt {
-            if let Some(mut stdin) = child.stdin.take() {
-                use tokio::io::AsyncWriteExt;
-                let bytes = prompt_text.as_bytes().to_vec();
-                tokio::spawn(async move {
-                    let _ = stdin.write_all(&bytes).await;
-                    let _ = stdin.shutdown().await;
-                });
-            }
-        }
-
-        let pid = child.id().unwrap_or(0);
-
-        let handle = TaskHandle {
-            task_id: task_id.clone(),
-            backend: backend.name.to_string(),
-            prompt_preview: prompt.chars().take(80).collect(),
-            state: TaskState::Running {
-                pid,
-                started_at: Instant::now(),
-            },
-            completed_at: None,
-        };
-
-        {
-            let mut tasks = self.tasks.lock().await;
-            tasks.insert(task_id.clone(), handle);
-        }
-
-        // Background task to collect output
-        let tasks_ref = self.tasks.clone();
-        let tid = task_id.clone();
-        let backend_name = backend.name.to_string();
+        call: Call,
+        timeout: Duration,
+    ) -> String {
+        let task = self.insert(backend, prompt, None);
+        let id = task.id.clone();
+        let mut cancel = task.cancel.subscribe();
         tokio::spawn(async move {
-            let start = Instant::now();
-            let result = tokio::time::timeout(timeout, child.wait_with_output()).await;
-            let duration = start.elapsed();
-
-            let new_state = match result {
-                Ok(Ok(output)) => {
-                    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-                    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-                    let exit_code = output.status.code().unwrap_or(-1);
-                    let parsed = parse_output(&backend_name, &stdout);
-                    TaskState::Completed {
-                        exit_code,
-                        stdout,
-                        stderr,
-                        duration,
-                        parsed: Some(parsed),
-                    }
-                }
-                Ok(Err(e)) => TaskState::Failed {
-                    error: e.to_string(),
-                    duration,
-                },
-                Err(_) => {
-                    // Timeout -- the child is killed on drop
-                    TaskState::TimedOut { duration }
+            let cancelled = async move {
+                // The sender lives in `task`, so this cannot fail early.
+                if cancel.wait_for(|cancel| *cancel).await.is_err() {
+                    std::future::pending::<()>().await;
                 }
             };
-
-            let mut tasks = tasks_ref.lock().await;
-            if let Some(handle) = tasks.get_mut(&tid) {
-                // A kill may have landed while we were collecting output;
-                // Killed is terminal — don't overwrite it with Completed.
-                if !matches!(handle.state, TaskState::Killed) {
-                    handle.state = new_state;
-                    handle.completed_at = Some(Instant::now());
-                }
-            }
+            let outcome = call.finish(timeout, cancelled).await;
+            task.finished.send_replace(Some(Finished::now(outcome)));
         });
-
-        Ok(task_id)
+        id
     }
 
-    /// Get a snapshot of a task's current state.
-    #[allow(dead_code)] // Public API for external callers; server uses get_task_with_parsed.
-    pub async fn get_task(&self, task_id: &str) -> Option<TaskSnapshot> {
-        let tasks = self.tasks.lock().await;
-        tasks.get(task_id).map(|h| self.snapshot(h))
+    /// Keep a result that is already complete, so it can be read in parts.
+    pub fn keep(&self, prompt: &str, outcome: Outcome) -> String {
+        self.insert(outcome.backend, prompt, Some(Finished::now(outcome)))
+            .id
+            .clone()
     }
 
-    /// Get task result as JSON, optionally including verbose parsed output
-    /// (tool usage history, token counts).
-    pub async fn get_task_with_parsed(
-        &self,
-        task_id: &str,
-        verbose: bool,
-    ) -> Option<serde_json::Value> {
-        let tasks = self.tasks.lock().await;
-        let handle = tasks.get(task_id)?;
-        let snapshot = self.snapshot(handle);
-        let mut json = serde_json::to_value(&snapshot).ok()?;
-
-        if verbose {
-            if let TaskState::Completed {
-                parsed: Some(ref p),
-                ..
-            } = &handle.state
-            {
-                if let Some(ref usage) = p.usage {
-                    json["usage"] = serde_json::to_value(usage).unwrap_or_default();
-                }
-                if !p.tool_usage.is_empty() {
-                    json["tool_usage"] = serde_json::to_value(&p.tool_usage).unwrap_or_default();
-                }
-            }
-        }
-
-        Some(json)
-    }
-
-    /// List all tasks (triggers cleanup of old completed tasks).
-    pub async fn list_tasks(&self) -> Vec<TaskSnapshot> {
-        let mut tasks = self.tasks.lock().await;
-
-        // Cleanup terminal-state tasks older than the configured TTL.
-        // checked_sub: Instant - Duration panics if it predates the monotonic
-        // epoch (e.g. within 30min of boot on Linux); skip cleanup instead.
-        if let Some(cutoff) = Instant::now().checked_sub(self.cleanup_ttl) {
-            tasks.retain(|_, h| h.completed_at.is_none_or(|t| t > cutoff));
-        }
-
-        tasks.values().map(|h| self.snapshot(h)).collect()
-    }
-
-    /// Remove terminal-state tasks from the registry.
-    ///
-    /// When `force` is true, removes all terminal tasks regardless of age.
-    /// When false, only removes tasks older than the cleanup TTL.
-    /// Returns the number of tasks removed.
-    pub async fn cleanup(&self, force: bool) -> usize {
-        let mut tasks = self.tasks.lock().await;
-        let before = tasks.len();
-        // checked_sub: see list_tasks — avoids a panic near the monotonic epoch.
-        let cutoff = Instant::now().checked_sub(self.cleanup_ttl);
-        tasks.retain(|_, h| {
-            if h.completed_at.is_none() {
-                return true; // keep running tasks
-            }
-            if force {
-                return false; // remove all terminal
-            }
-            // keep if not yet past TTL (or if the TTL window predates the clock epoch)
-            match cutoff {
-                Some(cutoff) => h.completed_at.is_some_and(|t| t > cutoff),
-                None => true,
-            }
+    fn insert(&self, backend: &'static str, prompt: &str, finished: Option<Finished>) -> Arc<Task> {
+        let mut tasks = self.lock();
+        tasks.remove_older_than(self.cleanup_ttl);
+        let order = tasks.count;
+        tasks.count += 1;
+        let task = Arc::new(Task {
+            id: Uuid::new_v4().to_string(),
+            order,
+            backend,
+            prompt_preview: prompt.chars().take(PREVIEW_CHARS).collect(),
+            started: Instant::now(),
+            cancel: watch::Sender::new(false),
+            finished: watch::Sender::new(finished),
         });
-        before - tasks.len()
+        tasks.by_id.insert(task.id.clone(), task.clone());
+        task
     }
 
-    /// Kill a running task.
-    pub async fn kill_task(&self, task_id: &str) -> anyhow::Result<()> {
-        let mut tasks = self.tasks.lock().await;
-        let handle = tasks
-            .get_mut(task_id)
-            .ok_or_else(|| anyhow::anyhow!("task {} not found", task_id))?;
-
-        match &handle.state {
-            TaskState::Running { pid, .. } => {
-                let pid = *pid;
-                // Kill process group on Unix (guard: pid 0 would signal our own group)
-                #[cfg(unix)]
-                if pid > 0 {
-                    // SAFETY: killpg sends a signal to the entire process group.
-                    // The pid was obtained from a process we spawned and placed
-                    // in its own group via setpgid(0, 0). SIGTERM allows graceful
-                    // shutdown; SIGKILL after 2s ensures cleanup.
-                    unsafe {
-                        libc::killpg(pid as libc::pid_t, libc::SIGTERM);
-                    }
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                        // SAFETY: Same process group as above — fallback SIGKILL.
-                        unsafe {
-                            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-                        }
-                    });
-                }
-                handle.state = TaskState::Killed;
-                handle.completed_at = Some(Instant::now());
-                Ok(())
-            }
-            _ => anyhow::bail!(
-                "task {} is not running (state: {:?})",
-                task_id,
-                handle.state
-            ),
-        }
+    pub fn get(&self, id: &str) -> Result<Arc<Task>, String> {
+        self.lock().by_id.get(id).cloned().ok_or_else(|| {
+            format!("no task has the ID '{id}'; finished tasks are removed after a while")
+        })
     }
 
-    /// Kill all running tasks. Called on server shutdown.
-    pub async fn shutdown_all(&self) {
-        let mut tasks = self.tasks.lock().await;
-        for handle in tasks.values_mut() {
-            if let TaskState::Running { pid, .. } = &handle.state {
-                #[cfg(unix)]
-                if *pid > 0 {
-                    // SAFETY: Sends SIGKILL to the process group we created.
-                    // Called during server shutdown to ensure no orphaned processes.
-                    unsafe {
-                        libc::killpg(*pid as libc::pid_t, libc::SIGKILL);
-                    }
-                }
-                handle.state = TaskState::Killed;
-                handle.completed_at = Some(Instant::now());
-            }
-        }
+    /// Summaries of all tasks, oldest first.
+    pub fn list(&self) -> Vec<TaskSummary> {
+        let mut tasks = self.lock();
+        tasks.remove_older_than(self.cleanup_ttl);
+        let mut all: Vec<_> = tasks.by_id.values().cloned().collect();
+        drop(tasks);
+        all.sort_by_key(|task| task.order);
+        all.iter().map(|task| task.summary()).collect()
     }
 
-    /// Wait for specific tasks to reach terminal state.
-    pub async fn wait_for_tasks(
-        &self,
-        task_ids: &[String],
-        timeout: Duration,
-    ) -> Vec<TaskSnapshot> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let tasks = self.tasks.lock().await;
-            let all_done = task_ids.iter().all(|id| {
-                tasks
-                    .get(id)
-                    .is_none_or(|h| !matches!(h.state, TaskState::Running { .. }))
-            });
-            if all_done || Instant::now() >= deadline {
-                return task_ids
-                    .iter()
-                    .filter_map(|id| tasks.get(id).map(|h| self.snapshot(h)))
-                    .collect();
-            }
-            drop(tasks); // release lock before sleeping
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-
-    fn snapshot(&self, handle: &TaskHandle) -> TaskSnapshot {
-        let (status, exit_code, stdout, stderr, duration_ms, session_id) = match &handle.state {
-            TaskState::Running { .. } => ("running".to_string(), None, None, None, None, None),
-            TaskState::Completed {
-                exit_code,
-                stdout,
-                stderr,
-                duration,
-                parsed,
-            } => {
-                let sid = parsed.as_ref().and_then(|p| p.session_id.clone());
-                // Use parsed result text when available, fall back to raw stdout
-                let display_stdout = parsed
-                    .as_ref()
-                    .filter(|p| p.is_structured)
-                    .map(|p| p.result.clone())
-                    .unwrap_or_else(|| stdout.clone());
-                (
-                    "completed".to_string(),
-                    Some(*exit_code),
-                    Some(display_stdout),
-                    Some(stderr.clone()),
-                    Some(duration.as_millis() as u64),
-                    sid,
-                )
-            }
-            TaskState::Failed { error, duration } => (
-                format!("failed: {}", error),
-                None,
-                None,
-                Some(error.clone()),
-                Some(duration.as_millis() as u64),
-                None,
-            ),
-            TaskState::TimedOut { duration } => (
-                "timed_out".to_string(),
-                None,
-                None,
-                None,
-                Some(duration.as_millis() as u64),
-                None,
-            ),
-            TaskState::Killed => ("killed".to_string(), None, None, None, None, None),
+    /// Remove finished tasks: all of them with `force`, else only those past
+    /// the cleanup TTL. Returns how many were removed.
+    pub fn cleanup(&self, force: bool) -> usize {
+        let ttl = if force {
+            Duration::ZERO
+        } else {
+            self.cleanup_ttl
         };
+        self.lock().remove_older_than(ttl)
+    }
 
-        TaskSnapshot {
-            task_id: handle.task_id.clone(),
-            backend: handle.backend.clone(),
-            status,
-            prompt_preview: handle.prompt_preview.clone(),
-            started_at: match &handle.state {
-                TaskState::Running { started_at, .. } => Some(*started_at),
-                _ => None,
-            },
-            exit_code,
-            stdout,
-            stderr,
-            duration_ms,
-            session_id,
+    fn lock(&self) -> MutexGuard<'_, Tasks> {
+        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Tasks {
+    fn remove_older_than(&mut self, ttl: Duration) -> usize {
+        let before = self.by_id.len();
+        self.by_id.retain(|_, task| match &*task.finished.borrow() {
+            Some(finished) => finished.at.elapsed() < ttl,
+            None => true,
+        });
+        before - self.by_id.len()
+    }
+}
+
+impl Finished {
+    fn now(outcome: Outcome) -> Self {
+        Self {
+            outcome: Arc::new(outcome),
+            at: Instant::now(),
         }
+    }
+}
+
+impl Task {
+    fn outcome(&self) -> Option<Arc<Outcome>> {
+        self.finished
+            .borrow()
+            .as_ref()
+            .map(|finished| finished.outcome.clone())
+    }
+
+    /// Resolves once the task has finished.
+    pub async fn done(&self) {
+        // An error means the sender is gone, but `self` holds it.
+        let _ = self.finished.subscribe().wait_for(Option::is_some).await;
+    }
+
+    /// Stop the task and wait until its processes are gone. Fails if it had
+    /// already finished.
+    pub async fn kill(&self) -> Result<Status, String> {
+        if let Some(outcome) = self.outcome() {
+            return Err(format!(
+                "task {} is not running; its status is {}",
+                self.id,
+                status_name(outcome.status)
+            ));
+        }
+        self.cancel.send_replace(true);
+        self.done().await;
+        Ok(self.outcome().map_or(Status::Killed, |o| o.status))
+    }
+
+    /// Part of the result, or just the state while the task is running.
+    pub fn page(&self, offset: usize, max_chars: usize, verbose: bool) -> BackendReply {
+        let mut reply = match self.outcome() {
+            Some(outcome) => outcome.page(offset, max_chars, verbose),
+            None => BackendReply::running(self.backend, self.started.elapsed()),
+        };
+        reply.task_id = Some(self.id.clone());
+        if let Some(next) = reply.next_offset {
+            reply.note = Some(format!(
+                "Read on with get_result(task_id=\"{}\", offset={next}).",
+                self.id
+            ));
+        }
+        reply
+    }
+
+    fn summary(&self) -> TaskSummary {
+        let outcome = self.outcome();
+        let outcome = outcome.as_deref();
+        TaskSummary {
+            task_id: self.id.clone(),
+            backend: self.backend.to_string(),
+            status: outcome.map_or(Status::Running, |o| o.status),
+            prompt_preview: self.prompt_preview.clone(),
+            duration_ms: millis(outcome.map_or_else(|| self.started.elapsed(), |o| o.duration)),
+            total_chars: outcome.map(|o| o.text.chars().count()),
+            session_id: outcome.and_then(|o| o.session_id.clone()),
+            error: outcome
+                .and_then(|o| o.error.as_ref())
+                .map(|error| error.chars().take(ERROR_PREVIEW_CHARS).collect()),
+        }
+    }
+}
+
+fn status_name(status: Status) -> &'static str {
+    match status {
+        Status::Running => "running",
+        Status::Completed => "completed",
+        Status::Failed => "failed",
+        Status::TimedOut => "timed_out",
+        Status::Killed => "killed",
+    }
+}
+
+/// Wait until every task has finished, `timeout` passes or `cancel` resolves.
+pub async fn wait_for_all(
+    tasks: &[Arc<Task>],
+    timeout: Duration,
+    cancel: impl Future<Output = ()>,
+) {
+    let all_done = async {
+        for task in tasks {
+            task.done().await;
+        }
+    };
+    tokio::select! {
+        () = all_done => {}
+        () = tokio::time::sleep(timeout) => {}
+        () = cancel => {}
     }
 }
 
@@ -467,50 +271,81 @@ impl TaskRegistry {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn test_new_registry_is_empty() {
-        let registry = TaskRegistry::new(300, true);
-        let tasks = registry.list_tasks().await;
-        assert!(tasks.is_empty());
-    }
-
-    #[test]
-    fn test_snapshot_serializes_to_json() {
-        let snapshot = TaskSnapshot {
-            task_id: "test-id".to_string(),
-            backend: "claude".to_string(),
-            status: "running".to_string(),
-            prompt_preview: "hello".to_string(),
-            started_at: None,
-            exit_code: None,
-            stdout: None,
-            stderr: None,
-            duration_ms: None,
-            session_id: None,
-        };
-        let json = serde_json::to_string(&snapshot);
-        assert!(json.is_ok());
-        let json_str = json.expect("serialization should succeed");
-        assert!(json_str.contains("test-id"));
-        // session_id should be omitted when None
-        assert!(!json_str.contains("session_id"));
-    }
-
-    #[test]
-    fn test_snapshot_with_session_id() {
-        let snapshot = TaskSnapshot {
-            task_id: "test-id".to_string(),
-            backend: "claude".to_string(),
-            status: "completed".to_string(),
-            prompt_preview: "hello".to_string(),
-            started_at: None,
+    fn outcome(text: &str) -> Outcome {
+        Outcome {
+            backend: "claude",
+            status: Status::Completed,
+            text: text.to_string(),
+            error: None,
+            session_id: Some("s1".to_string()),
+            model: None,
+            usage: None,
+            cost_usd: None,
+            tool_usage: Vec::new(),
+            stderr: String::new(),
             exit_code: Some(0),
-            stdout: Some("result".to_string()),
-            stderr: None,
-            duration_ms: Some(1000),
-            session_id: Some("sess-abc-123".to_string()),
-        };
-        let json_str = serde_json::to_string(&snapshot).unwrap();
-        assert!(json_str.contains("sess-abc-123"));
+            output_truncated: false,
+            duration: Duration::from_millis(5),
+        }
+    }
+
+    #[test]
+    fn lists_metadata_in_order_without_results() {
+        let registry = TaskRegistry::new(Duration::from_secs(60));
+        assert!(registry.list().is_empty());
+        for n in 0..5 {
+            registry.keep(&format!("prompt {n}"), outcome("THE-RESULT"));
+        }
+        let list = registry.list();
+        let prompts: Vec<_> = list.iter().map(|t| t.prompt_preview.as_str()).collect();
+        assert_eq!(
+            prompts,
+            ["prompt 0", "prompt 1", "prompt 2", "prompt 3", "prompt 4"]
+        );
+        let json = serde_json::to_string(&list).unwrap();
+        assert!(!json.contains("THE-RESULT"), "{json}");
+        assert_eq!(list[0].total_chars, Some(10));
+    }
+
+    #[test]
+    fn cleanup_respects_age_and_running_tasks() {
+        let registry = TaskRegistry::new(Duration::from_secs(60));
+        let id = registry.keep("done", outcome("x"));
+        registry.insert("codex", "running", None);
+        assert_eq!(registry.cleanup(false), 0);
+        assert_eq!(registry.cleanup(true), 1);
+        assert!(registry.get(&id).is_err());
+        assert_eq!(registry.list().len(), 1);
+
+        let registry = TaskRegistry::new(Duration::ZERO);
+        registry.keep("done", outcome("x"));
+        assert!(registry.list().is_empty());
+    }
+
+    #[test]
+    fn pages_name_the_next_call() {
+        let registry = TaskRegistry::new(Duration::from_secs(60));
+        let id = registry.keep("p", outcome("abcdef"));
+        let page = registry.get(&id).unwrap().page(2, 2, false);
+        assert_eq!((page.result.as_str(), page.next_offset), ("cd", Some(4)));
+        assert!(page.note.unwrap().contains("offset=4"));
+        let last = registry.get(&id).unwrap().page(4, 2, false);
+        assert_eq!((last.result.as_str(), last.next_offset), ("ef", None));
+        assert!(last.note.is_none());
+    }
+
+    #[tokio::test]
+    async fn finished_tasks_cannot_be_killed() {
+        let registry = TaskRegistry::new(Duration::from_secs(60));
+        let id = registry.keep("p", outcome("x"));
+        let error = registry.get(&id).unwrap().kill().await.unwrap_err();
+        assert!(error.contains("status is completed"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn waiting_stops_at_the_timeout() {
+        let registry = TaskRegistry::new(Duration::from_secs(60));
+        let task = registry.insert("codex", "running", None);
+        wait_for_all(&[task], Duration::from_millis(10), std::future::pending()).await;
     }
 }

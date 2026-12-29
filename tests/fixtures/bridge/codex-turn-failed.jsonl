@@ -1,0 +1,6 @@
+{"type":"thread.started","thread_id":"00000000-0000-4000-8000-000000000016"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Codex is ignoring 2 unrecognized configuration settings. Check for typos or deprecated settings.\n  user (/redacted/path): `features.experimental_use_rmcp_client` is ignored.\n  user (/redacted/path): `mcp_servers.context7.type` is ignored.","severity":"warning"}}
+{"type":"item.completed","item":{"id":"item_1","type":"error","message":"Codex is ignoring 2 unrecognized configuration settings. Check for typos or deprecated settings.\n  user (/redacted/path): `features.experimental_use_rmcp_client` is ignored.\n  user (/redacted/path): `mcp_servers.context7.type` is ignored.","severity":"warning"}}
+{"type":"turn.started"}
+{"type":"error","message":"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."}
+{"type":"turn.failed","error":{"message":"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."}}

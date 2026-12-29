@@ -309,14 +309,20 @@ pub struct McpBridgeConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
 
-    /// Whether to pass auto-approval flags (e.g., --dangerously-skip-permissions)
-    /// to backends. Default: true. Set to false to require interactive approval.
+    /// What backends may do: "read-only" (default), "workspace-write" or "full".
+    /// Mapped to each CLI's own sandbox and permission flags.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<AccessLevel>,
+
+    /// Deprecated predecessor of `access`: `true` means "full" and `false`
+    /// means "read-only". Ignored when `access` is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_approve: Option<bool>,
 
     /// Optional directory allowlist for file-reading tools (research, analyze_code).
-    /// When set, only files under these directories can be read.
-    /// Paths are canonicalized at startup; relative paths are resolved from cwd.
+    /// When set, only files under these directories can be read, and `work_dir`
+    /// must be inside them. A leading `~` is the home directory; relative paths
+    /// are resolved from the bridge's working directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_dirs: Option<Vec<String>>,
 
@@ -325,6 +331,47 @@ pub struct McpBridgeConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cleanup_ttl_secs: Option<u64>,
 }
+
+impl McpBridgeConfig {
+    /// The configured access level, honouring the deprecated `auto-approve`
+    /// key when `access` is absent. `None` when neither is set.
+    pub fn access_level(&self) -> Option<AccessLevel> {
+        self.access.or(self.auto_approve.map(|approve| {
+            if approve {
+                AccessLevel::Full
+            } else {
+                AccessLevel::ReadOnly
+            }
+        }))
+    }
+}
+
+/// How much a bridge backend may change on this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum AccessLevel {
+    /// Read files and answer; no edits and no state-changing commands.
+    #[default]
+    ReadOnly,
+    /// Also edit files in the working directory.
+    WorkspaceWrite,
+    /// No restrictions and no approval prompts.
+    Full,
+}
+
+impl AccessLevel {
+    /// The spelling used in `great.toml` and on the command line.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::WorkspaceWrite => "workspace-write",
+            Self::Full => "full",
+        }
+    }
+}
+
+/// Backend names accepted in the `[mcp-bridge]` section.
+const KNOWN_BRIDGE_BACKENDS: [&str; 5] = ["gemini", "codex", "claude", "grok", "ollama"];
 
 /// A validation message produced by [`GreatConfig::validate`].
 #[derive(Debug, Clone)]
@@ -426,17 +473,36 @@ impl GreatConfig {
                     )));
                 }
             }
-            if let Some(backends) = &bridge.backends {
-                let known_backends = ["gemini", "codex", "claude", "grok", "ollama"];
-                for b in backends {
-                    if !known_backends.contains(&b.as_str()) {
-                        messages.push(ConfigMessage::Warning(format!(
-                            "mcp-bridge: unknown backend '{}' -- known backends: {}",
-                            b,
-                            known_backends.join(", ")
-                        )));
-                    }
+            for b in bridge
+                .backends
+                .iter()
+                .flatten()
+                .chain(&bridge.default_backend)
+            {
+                if !KNOWN_BRIDGE_BACKENDS.contains(&b.as_str()) {
+                    messages.push(ConfigMessage::Warning(format!(
+                        "mcp-bridge: unknown backend '{}' -- known backends: {}",
+                        b,
+                        KNOWN_BRIDGE_BACKENDS.join(", ")
+                    )));
                 }
+            }
+            if let Some(approve) = bridge.auto_approve {
+                let advice = match bridge.access {
+                    Some(access) => format!("ignored because access = \"{}\"", access.as_str()),
+                    None => format!(
+                        "use access = \"{}\" instead of auto-approve = {approve}",
+                        bridge.access_level().unwrap_or_default().as_str()
+                    ),
+                };
+                messages.push(ConfigMessage::Warning(format!(
+                    "mcp-bridge: 'auto-approve' is deprecated -- {advice}"
+                )));
+            }
+            if bridge.timeout_secs == Some(0) {
+                messages.push(ConfigMessage::Error(
+                    "mcp-bridge: 'timeout-secs' must be at least 1".to_string(),
+                ));
             }
         }
 
