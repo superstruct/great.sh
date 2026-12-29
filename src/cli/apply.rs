@@ -102,7 +102,7 @@ fn download_and_install_nerd_font(home: &Path, spec: &NerdFontSpec) -> Result<()
     let mut count = 0usize;
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
-        let name = file.name().to_string();
+        let name = file.name()?.to_string();
         if name.ends_with(".ttf") {
             // Use only the filename, not any directory prefix inside the zip
             let file_name = Path::new(&name)
