@@ -10,7 +10,7 @@ export interface ComparisonRow {
 
 export const comparisonData: ComparisonRow[] = [
   {
-    feature: 'One-command full setup',
+    feature: 'AI environment from one file',
     great: true,
     chezmoi: false,
     mise: false,
@@ -37,7 +37,7 @@ export const comparisonData: ComparisonRow[] = [
     manual: true,
   },
   {
-    feature: 'AI agent orchestration loop',
+    feature: 'Agent build loop',
     great: true,
     chezmoi: false,
     mise: false,
@@ -92,7 +92,7 @@ export const comparisonData: ComparisonRow[] = [
   },
   {
     feature: 'Dotfiles management',
-    great: true,
+    great: false,
     chezmoi: true,
     mise: false,
     nix: true,

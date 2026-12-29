@@ -37,7 +37,7 @@ export function Config() {
               </li>
               <li className="flex items-start gap-2">
                 <span className="text-accent mt-0.5">&#10003;</span>
-                Composable templates &mdash; merge multiple configs
+                Templates &mdash; start from one, or merge one into your file
               </li>
             </ul>
           </div>

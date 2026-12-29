@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { AnimatedSection } from '@/components/shared/AnimatedSection'
 import { Container } from '@/components/layout/Container'
 import { TerminalWindow } from '@/components/shared/TerminalWindow'
-import { bridgeAddCommand, bridgeDemoOutput, mcpBridgeOutput } from '@/data/commands'
+import { bridgeAddCommand, bridgeConfigToml, bridgeDemoOutput } from '@/data/commands'
 import { motion } from 'motion/react'
 import { Check, Copy } from 'lucide-react'
 
@@ -25,7 +25,7 @@ const bridgeFeatures = [
   },
   {
     label: 'Guardrails',
-    desc: 'allowed-dirs allowlist for file-reading tools, per-task timeouts, opt-out of auto-approval flags.',
+    desc: 'Read-only by default, enforced by each CLI’s own sandbox and permission flags. Per-task timeouts and an allowlist for file-reading tools.',
   },
 ]
 
@@ -119,9 +119,9 @@ export function Bridge() {
                 {bridgeDemoOutput}
               </pre>
             </TerminalWindow>
-            <TerminalWindow title="great mcp-bridge --preset agent">
+            <TerminalWindow title="great.toml">
               <pre className="text-xs leading-relaxed text-text-secondary whitespace-pre-wrap">
-                {mcpBridgeOutput}
+                {bridgeConfigToml}
               </pre>
             </TerminalWindow>
           </motion.div>

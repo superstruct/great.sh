@@ -8,22 +8,16 @@ export function Templates() {
     <AnimatedSection id="templates">
       <Container>
         <h2 className="font-display text-3xl md:text-4xl text-text-primary text-center mb-4">
-          Template marketplace
+          Start from a template
         </h2>
         <p className="text-text-secondary text-center mb-16 max-w-xl mx-auto">
-          Premium environment configs available on{' '}
-          <a
-            href="https://architecton.ai"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-accent hover:underline"
-          >
-            architecton.ai
-          </a>
-          . Install with <code className="text-accent font-mono text-sm">great template apply &lt;id&gt;</code>.
+          Built into the binary. Start with{' '}
+          <code className="text-accent font-mono text-sm">great init --template &lt;id&gt;</code>, or merge one
+          into an existing file with{' '}
+          <code className="text-accent font-mono text-sm">great template apply &lt;id&gt;</code>.
         </p>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
           {templates.map((template, i) => (
             <motion.div
               key={template.id}
@@ -37,20 +31,15 @@ export function Templates() {
                 <code className="text-accent text-xs bg-accent-muted px-2 py-1 rounded font-mono">
                   {template.id}
                 </code>
-                {template.source === 'architecton.ai' && (
-                  <span className="text-xs text-text-tertiary border border-border px-2 py-0.5 rounded">
-                    via architecton.ai
-                  </span>
-                )}
               </div>
               <h3 className="font-display text-lg text-text-primary mb-2">{template.name}</h3>
               <p className="text-text-secondary text-sm mb-4 flex-1">{template.description}</p>
 
               <div className="space-y-3 pt-4 border-t border-border">
                 <div>
-                  <span className="text-text-tertiary text-xs uppercase tracking-wider">Agents</span>
+                  <span className="text-text-tertiary text-xs uppercase tracking-wider">Tools</span>
                   <div className="flex flex-wrap gap-1.5 mt-1">
-                    {template.agents.map((a) => (
+                    {template.tools.map((a) => (
                       <span key={a} className="text-xs bg-bg-tertiary text-text-secondary px-2 py-0.5 rounded">
                         {a}
                       </span>
@@ -70,18 +59,6 @@ export function Templates() {
               </div>
             </motion.div>
           ))}
-        </div>
-
-        <div className="mt-12 text-center">
-          <a
-            href="https://architecton.ai"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-2 text-accent hover:underline font-medium"
-          >
-            Browse all templates on architecton.ai
-            <span aria-hidden="true">&rarr;</span>
-          </a>
         </div>
       </Container>
     </AnimatedSection>

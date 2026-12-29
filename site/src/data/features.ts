@@ -8,31 +8,31 @@ export const features: Feature[] = [
   {
     title: 'One MCP Server, Five Backends',
     description:
-      'The great.sh MCP bridge multiplexes Gemini, Codex, Claude, Grok, and local Ollama behind one stdio MCP server — sync prompts, async tasks, research and code-analysis tools. Pure Rust, no Node.js. One claude mcp add and every backend is on tap.',
+      'The great.sh MCP bridge puts Gemini, Codex, Claude, Grok, and local Ollama behind one stdio MCP server: sync prompts, background tasks, research and code-analysis tools. Read-only by default. One claude mcp add and every backend is on tap.',
     icon: 'bridge',
   },
   {
-    title: 'One Command Setup',
+    title: 'Declared, Then Confirmed',
     description:
-      'From a blank machine to a fully configured AI dev environment. Install tools, runtimes, and shell config in a single command.',
+      'One great.toml describes your tools, runtimes and shell. great apply shows what it would change and asks first. It touches only what the file declares.',
     icon: 'terminal',
   },
   {
     title: 'MCP Server Management',
     description:
-      'Install, configure, and credential-inject external MCP servers from the official registry. Health checks, cross-client config sync, and curated bundles for third-party tools.',
+      'Add well-known servers by name, or any other by command or URL. Entries you wrote yourself in .mcp.json are never touched, and great mcp test connects to each server to check that it works.',
     icon: 'server',
   },
   {
     title: 'Credential Vault',
     description:
-      'Source API keys from env, 1Password, Bitwarden, or your system keychain and inject them where tools expect them. BYO credentials — nothing leaves your machine.',
+      'Config files hold references, never values. great vault run looks secrets up in your environment, 1Password, Bitwarden or system keychain, and passes them to one command only.',
     icon: 'shield',
   },
   {
-    title: 'AI Agent Orchestration',
+    title: 'An Evidence-Gated Loop',
     description:
-      'The great.sh Loop: an evidence-gated agent team installed into Claude Code with one command. A builder implements, an adversarial verifier tries to prove the change broken or insecure, a reviewer guards quality — and nothing ships without cited command output. Run great loop install to set it up.',
+      'A Claude Code plugin that takes a task from spec to commit. A builder implements it, an adversarial verifier tries to break it, a reviewer guards quality, and nothing ships without cited command output. Run great loop install to set it up.',
     icon: 'brain',
   },
 ]

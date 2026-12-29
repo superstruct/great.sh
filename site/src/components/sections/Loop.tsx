@@ -8,25 +8,25 @@ const phases = [
   {
     label: 'Phase 1 — Plan',
     agents: [
-      { name: 'Lead', role: 'Spec + self-review', methodology: 'Your session picks the task, writes the spec, and hunts its own gaps before any code' },
-      { name: 'Scout', role: 'Recon (optional)', methodology: 'Read-only map of large or unfamiliar change surfaces' },
+      { name: 'Lead', role: 'Spec + self-review', methodology: 'Your session picks the task and writes a spec with acceptance criteria anyone can check' },
+      { name: 'Scout', role: 'Recon (optional)', methodology: 'Maps large or unfamiliar code first. Cannot edit files' },
     ],
     flow: 'sequential' as const,
   },
   {
-    label: 'Phase 2 — Build & Verify',
+    label: 'Phase 2 — Build, check, fix',
     agents: [
-      { name: 'Builder', role: 'Build', methodology: 'Turns specs into working code, runs all quality gates, answers findings with evidence' },
-      { name: 'Verifier', role: 'Adversarial verify', methodology: 'Tries to prove the change broken or insecure — correctness, regression, security, performance. Findings must cite reproductions' },
-      { name: 'Reviewer', role: 'Quality review', methodology: 'Read-only review — structure, simplification, UX, output design, docs' },
+      { name: 'Builder', role: 'Build', methodology: 'Implements the spec, makes the quality gates pass, and fixes confirmed findings' },
+      { name: 'Verifier', role: 'Adversarial verify', methodology: 'Runs the change and tries to prove it broken or insecure. A finding blocks only with a reproduction' },
+      { name: 'Reviewer', role: 'Quality review', methodology: 'Judges structure, simplicity, UX and docs. Cannot edit files or run commands' },
     ],
     flow: 'parallel' as const,
-    note: 'Ends when gates are green and no CONFIRMED findings remain — not after a fixed number of rounds',
+    note: 'Verifier and reviewer run in parallel with fresh context. The cycle ends when every gate passes, no confirmed high or critical finding is open, and the reviewer approves',
   },
   {
     label: 'Phase 3 — Finish',
     agents: [
-      { name: 'Lead', role: 'Commit + observe', methodology: 'Commits only with all gates green, writes the observer report, one config change max' },
+      { name: 'Lead', role: 'Commit + observe', methodology: 'Commits, files leftover findings in the backlog, and writes a short report' },
     ],
     flow: 'sequential' as const,
   },
@@ -34,9 +34,9 @@ const phases = [
 
 const slashCommands = [
   { cmd: '/great:backlog', desc: 'Capture requirements into .tasks/backlog/ — run this first' },
-  { cmd: '/great:loop', desc: 'Full evidence-gated development cycle' },
+  { cmd: '/great:loop', desc: 'Take one task from spec to commit' },
   { cmd: '/great:bugfix', desc: 'Targeted fix: reproduce, patch, verify, commit' },
-  { cmd: '/great:deploy', desc: 'Build and verify release artifacts with a rollback path defined up front' },
+  { cmd: '/great:deploy', desc: 'Build, check and deploy a release, with the rollback path prepared first' },
   { cmd: '/great:discover', desc: 'UX discovery sweep — reviewer maps journeys, lead files issues' },
 ]
 
@@ -50,12 +50,11 @@ export function Loop() {
           <span className="text-text-secondary">— evidence over role-play</span>
         </h2>
         <p className="text-text-secondary text-center mb-16 max-w-2xl mx-auto leading-relaxed">
-          The great.sh Loop is an evidence-gated agent methodology that ships
-          inside every great.sh install. One command configures Claude Code with
-          a lean team — a builder, an adversarial verifier, and a quality
-          reviewer, plus an optional scout — where no agent declares success
-          without cited command output and phases end when exit criteria are
-          met, not after a fixed number of rounds. Type{' '}
+          The great.sh Loop is a Claude Code plugin that takes one task from spec
+          to commit. A builder implements it, then an adversarial verifier and a
+          quality reviewer check it independently. Nobody declares success without
+          cited command output, and the cycle ends when its exit criteria are met,
+          not after a fixed number of rounds. Type{' '}
           <code className="text-accent text-sm bg-accent-muted px-1.5 py-0.5 rounded font-mono">
             /great:backlog
           </code>{' '}

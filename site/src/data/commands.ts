@@ -1,129 +1,100 @@
 export const installCommand = 'curl -sSL https://great.sh/install.sh | sh'
 
-export const initWizardOutput = `$ great init
+export const initWizardOutput = `$ great init --template ai-fullstack-ts
 
-  Welcome to great.sh — AI Dev Environment Manager
+✓ Created great.toml from template 'ai-fullstack-ts'
 
-  ? What would you like to set up?
-  > Full AI Development Environment (recommended)
+$ great apply
 
-  ? Select your AI agents:
-  > [x] Claude Code (orchestrator)
-    [x] OpenAI Codex CLI
-    [x] Google Gemini CLI
+Runtimes (via mise)
+ℹ   deno latest — install
+ℹ   node 22 — install
 
-  ? Select MCP servers to configure:
-  > [x] GitHub (repos, PRs, issues)
-    [x] Filesystem (secure file access)
-    [x] Memory (knowledge graph)
-    [x] Playwright (browser automation)
+CLI Tools
+✓   gh — already installed
+✓   pnpm — already installed
+ℹ   typescript — install 'typescript' with npm
 
-  ? Enter your API keys (stored in system keychain):
-    ANTHROPIC_API_KEY: ********************
-    OPENAI_API_KEY: ********************
+MCP Servers
+ℹ   filesystem — add to .mcp.json
+ℹ   great-bridge — add to .mcp.json
 
-  [check] Installing tools: node 22, python 3.12, gh, ripgrep...
-  [check] Configuring Claude Code with 2 AI agent MCP servers
-  [check] Configuring 4 additional MCP servers
-  [check] Injecting credentials into MCP server configs
+Claude Code
+✓   Claude Code — already installed`
 
-  Your AI dev environment is ready!
-
-  Run \`claude\` to start Claude Code with all MCP servers.
-  Run \`great loop install\` to add the great.sh Loop agent team.`
-
-export const sampleToml = `# great.toml — AI Dev Environment Specification
+export const sampleToml = `# great.toml
 
 [project]
 name = "my-saas-app"
-template = "ai-fullstack-ts"
 
 [tools]
 node = "22"
 python = "3.12"
 
 [tools.cli]
-packages = [
-  "gh", "docker", "ripgrep", "fzf",
-  "starship", "zoxide", "bat", "eza",
-  "lazygit", "atuin", "zellij",
-]
+gh = "latest"
+uv = "latest"
+starship = "latest"
 
 [agents.claude]
-role = "orchestrator"
+provider = "anthropic"
 
-[agents.codex]
-role = "mcp-server"
-transport = "stdio"
+[mcp.playwright]
+command = "npx"
+args = ["-y", "@playwright/mcp@latest"]
 
-[agents.gemini]
-role = "mcp-server"
-transport = "stdio"
-
-[mcp.filesystem]
-source = "registry:modelcontextprotocol/server-filesystem"
-transport = "stdio"
-
-[mcp.memory]
-source = "registry:modelcontextprotocol/server-memory"
-transport = "stdio"
+[mcp.github]
+url = "https://api.githubcopilot.com/mcp/"
+headers = { Authorization = "Bearer \${GITHUB_PAT}" }
 
 [mcp-bridge]
 preset = "agent"
-default-backend = "gemini"
+access = "read-only"
 
 [secrets]
-provider = "great-vault"
-required = [
-  "ANTHROPIC_API_KEY",
-  "OPENAI_API_KEY",
-  "GITHUB_TOKEN",
-]`
+provider = "1password"
+required = ["GITHUB_PAT"]`
 
 export const loopInstallOutput = `$ great loop install --project
 
-  great.sh Loop -- Installing plugin
+great.sh Loop — Installing plugin
 
-  [check] Marketplace registered
-  [check] Plugin installed via claude plugin install
-  [check] Agent Teams config -> ~/.claude/teams/loop/
-  [check] Settings updated (env, statusLine) -> ~/.claude/settings.json
-  [check] .tasks/ created, .gitignore updated
+✓ Marketplace registered
+✓ Plugin installed via claude plugin install
+✓ statusLine -> ~/.claude/settings.json
+✓ .tasks/ created, .gitignore updated
 
-  great.sh Loop installed!
+great.sh Loop installed!
 
-  Roles: builder, verifier, reviewer + optional scout
-  Model: inherits your session model (pin per-role in teams config)
-  Usage: claude -> /great:loop [task description]`
+ℹ Roles: builder, verifier, reviewer + optional scout
+ℹ Model: inherits your session model
+ℹ Usage: claude -> /great:loop [task description]`
 
 export const bridgeAddCommand =
   'claude mcp add --scope user great-bridge -- great mcp-bridge'
 
 export const bridgeDemoOutput = `$ claude
-> Get a second opinion on this diff: ask gemini to review it,
+> Get a second opinion on this diff: ask codex to review it,
   and ask the local ollama model to summarize the risk.
 
-* great-bridge - prompt (backend: "gemini")
-  |- Gemini: Rename is safe, but line 42 drops the error
+* great-bridge - prompt (backend: "codex")
+  |- Codex: Rename is safe, but line 42 drops the error
      context — propagate the source error instead.
 
-* great-bridge - prompt (backend: "ollama", model: "llama3.2")
+* great-bridge - prompt (backend: "ollama")
   |- Ollama: Low risk. One behavioral change in retry logic.
 
 * Both backends agree the rename is safe. Fixing line 42.`
 
-export const mcpBridgeOutput = `$ great mcp-bridge --preset agent
+export const bridgeConfigToml = `[mcp-bridge]
+backends = ["codex", "ollama"]
+default-backend = "codex"
+preset = "agent"
 
-  great.sh MCP Bridge — Starting (preset: agent)
+# read-only: read files and answer (default)
+# workspace-write: also edit the working directory
+# full: no sandbox, no approval prompts
+access = "read-only"
 
-  Discovering backends...
-  [check] Gemini CLI    gemini (GEMINI_API_KEY set)
-  [check] Codex CLI     codex  (OPENAI_API_KEY set)
-  [check] Claude CLI    claude (logged in)
-  [check] Ollama        ollama (local)
-
-  Preset: agent (7 tools)
-  Tools: prompt, run, wait, list_tasks, get_result,
-         kill_task, cleanup_tasks
-
-  Listening on stdio (JSON-RPC 2.0)`
+allowed-dirs = ["~/src"]
+timeout-secs = 300`

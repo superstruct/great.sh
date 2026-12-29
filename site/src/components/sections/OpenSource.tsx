@@ -16,7 +16,7 @@ export function OpenSource() {
             without an account. No paywalls, no telemetry &mdash; the tool is yours to keep, forever.
           </p>
           <p className="text-text-tertiary text-sm mb-10">
-            BYO credentials. We never see your API keys. Secrets stay in your system keychain.
+            BYO credentials. We never see your API keys. Secrets stay in your own provider.
           </p>
 
           <motion.div
@@ -48,21 +48,12 @@ export function OpenSource() {
           <p className="text-text-tertiary text-sm mt-6">
             great.sh is in alpha. Found a bug or have a suggestion?{' '}
             <a
-              href="https://github.com/superstruct/great.sh/issues"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-accent hover:text-accent-hover transition-colors"
-            >
-              Open an issue
-            </a>
-            {' '}or{' '}
-            <a
               href="https://github.com/superstruct/great.sh/discussions"
               target="_blank"
               rel="noopener noreferrer"
               className="text-accent hover:text-accent-hover transition-colors"
             >
-              start a discussion
+              Start a discussion
             </a>.
           </p>
         </div>

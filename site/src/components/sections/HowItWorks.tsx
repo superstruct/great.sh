@@ -14,25 +14,25 @@ const steps = [
   {
     number: '02',
     title: 'Initialize',
-    description: 'Interactive wizard picks your AI agents, MCP servers, and tools. Enter API keys once.',
+    description: 'Answer a few questions, or start from a template. You get one great.toml to review.',
     command: 'great init',
   },
   {
     number: '03',
-    title: 'Code',
-    description: 'Claude Code launches with all MCP servers connected. Codex and Gemini available as tools.',
-    command: 'claude',
+    title: 'Apply',
+    description: 'See exactly what would be installed or changed, then confirm. Nothing outside the file is touched.',
+    command: 'great apply',
   },
   {
     number: '04',
-    title: 'Snapshot',
-    description: 'Save a local config snapshot. Restore it anytime, or on a fresh install.',
-    command: 'great sync push',
+    title: 'Code',
+    description: 'Start Claude Code with your MCP servers and bridge backends. Secrets go to that process only.',
+    command: 'great vault run -- claude',
   },
   {
     number: '05',
     title: 'Start the Loop',
-    description: 'Install the evidence-gated agent team into Claude Code. Type /great:backlog to capture requirements, then /great:loop to build.',
+    description: 'Install the build, verify and review cycle into Claude Code. Type /great:backlog to capture requirements, then /great:loop to build.',
     command: 'great loop install --project',
   },
 ]
@@ -79,7 +79,7 @@ export function HowItWorks() {
             viewport={{ once: true, margin: '-50px' }}
             transition={{ duration: 0.5, delay: 0.2 }}
           >
-            <TerminalWindow title="great init">
+            <TerminalWindow title="~/my-project">
               <pre className="text-xs leading-relaxed text-text-secondary whitespace-pre-wrap">
                 {initWizardOutput}
               </pre>
