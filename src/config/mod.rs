@@ -21,11 +21,13 @@ pub fn load(path: Option<&str>) -> Result<GreatConfig> {
 
     let contents = std::fs::read_to_string(&config_path)
         .with_context(|| format!("failed to read {}", config_path.display()))?;
-    let config: GreatConfig = toml::from_str(&contents)
-        .with_context(|| format!("failed to parse {}", config_path.display()))?;
+    let parse_error = || format!("failed to parse {}", config_path.display());
+    let document: toml::Table = contents.parse().with_context(parse_error)?;
+    let config: GreatConfig = toml::from_str(&contents).with_context(parse_error)?;
 
     // Run validation and report issues
-    let messages = config.validate();
+    let mut messages = GreatConfig::check_sections(&document);
+    messages.extend(config.validate());
     for msg in &messages {
         match msg {
             ConfigMessage::Warning(w) => {

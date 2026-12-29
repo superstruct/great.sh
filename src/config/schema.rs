@@ -28,6 +28,43 @@ pub struct GreatConfig {
     pub mcp_bridge: Option<McpBridgeConfig>,
 }
 
+impl GreatConfig {
+    /// The section names `great.toml` can have.
+    const SECTIONS: [&'static str; 7] = [
+        "project",
+        "tools",
+        "agents",
+        "mcp",
+        "secrets",
+        "platform",
+        "mcp-bridge",
+    ];
+
+    /// Check for sections that would be ignored because of their name.
+    ///
+    /// One that looks like a misspelled `[mcp-bridge]` or `[mcp]` is an error,
+    /// as it may hold restrictions. Others only get a warning, so that a file
+    /// written for a newer version still loads.
+    pub fn check_sections(document: &toml::Table) -> Vec<ConfigMessage> {
+        document
+            .keys()
+            .filter(|key| !Self::SECTIONS.contains(&key.as_str()))
+            .map(|key| {
+                if key.to_ascii_lowercase().starts_with("mcp") {
+                    ConfigMessage::Error(format!(
+                        "unknown section [{key}] -- did you mean [mcp-bridge] or [mcp.<name>]?"
+                    ))
+                } else {
+                    ConfigMessage::Warning(format!(
+                        "unknown section [{key}] is ignored -- known sections: {}",
+                        Self::SECTIONS.join(", ")
+                    ))
+                }
+            })
+            .collect()
+    }
+}
+
 /// Project metadata section.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ProjectConfig {
@@ -288,8 +325,11 @@ pub struct PlatformOverride {
 ///
 /// Controls which AI CLI backends the bridge exposes, the default backend
 /// for tool calls that omit a backend parameter, and per-task timeout.
+///
+/// An unknown key is an error: a misspelled `allowed-dirs` or `access` would
+/// otherwise drop a restriction without a word.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct McpBridgeConfig {
     /// Restrict to a subset of backends (default: auto-detect all installed).
     /// Valid values: "gemini", "codex", "claude", "grok", "ollama".
@@ -617,7 +657,11 @@ impl GreatConfig {
             .flat_map(|mcp| {
                 let env = mcp.env.iter().flat_map(|m| m.values());
                 let headers = mcp.headers.iter().flat_map(|m| m.values());
-                env.chain(headers).chain(mcp.url.iter()).map(String::as_str)
+                env.chain(headers)
+                    .chain(&mcp.url)
+                    .chain(&mcp.command)
+                    .chain(mcp.args.iter().flatten())
+                    .map(String::as_str)
             });
 
         api_keys
@@ -1227,6 +1271,38 @@ required = ["REQUIRED"]
         assert_eq!(config.find_secret_refs(), ["TOKEN"]);
         assert_eq!(config.declared_secrets(), ["REQUIRED", "TOKEN"]);
         assert_eq!(config.optional_secrets(), ["HOST"]);
+    }
+
+    #[test]
+    fn test_unknown_bridge_keys_are_errors() {
+        for key in ["allowed_dirs = [\"x\"]", "acess = \"read-only\""] {
+            let error = toml::from_str::<GreatConfig>(&format!("[mcp-bridge]\n{key}")).unwrap_err();
+            assert!(error.to_string().contains("unknown field"), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_unknown_sections_are_reported() {
+        let check = |toml: &str| GreatConfig::check_sections(&toml.parse().unwrap());
+        assert!(check("[project]\n[mcp.a]\ncommand = \"x\"\n[mcp-bridge]").is_empty());
+        for typo in ["[mcp-brigde]", "[mcp_bridge]", "[mcps.a]"] {
+            assert!(
+                matches!(&check(typo)[..], [ConfigMessage::Error(e)] if e.contains("[mcp-bridge]")),
+                "{typo}"
+            );
+        }
+        assert!(
+            matches!(&check("[hooks]")[..], [ConfigMessage::Warning(w)] if w.contains("[hooks]"))
+        );
+    }
+
+    #[test]
+    fn test_secret_refs_cover_command_and_args() {
+        let config: GreatConfig = toml::from_str(
+            "[mcp.a]\ncommand = \"${BIN_DIR}/srv\"\nargs = [\"--token\", \"${ARG_TOKEN}\"]",
+        )
+        .unwrap();
+        assert_eq!(config.declared_secrets(), ["ARG_TOKEN", "BIN_DIR"]);
     }
 
     fn bridge_config(section: &str) -> GreatConfig {
