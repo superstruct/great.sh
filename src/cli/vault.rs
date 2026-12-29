@@ -296,15 +296,9 @@ fn import_from_dotenv(path: &str) -> Result<()> {
         // Strip optional 'export ' prefix
         let trimmed = trimmed.strip_prefix("export ").unwrap_or(trimmed);
 
-        let parsed = trimmed.split_once('=').map(|(key, value)| {
-            let value = value.trim();
-            let unquoted = value
-                .strip_prefix('"')
-                .and_then(|v| v.strip_suffix('"'))
-                .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-                .unwrap_or(value);
-            (key.trim(), unquoted)
-        });
+        let parsed = trimmed
+            .split_once('=')
+            .map(|(key, value)| (key.trim(), dotenv_value(value)));
         match parsed {
             Some((key, value)) if !key.is_empty() && !value.is_empty() => {
                 entries.push((key.to_string(), SecretValue::new(value)));
@@ -314,6 +308,35 @@ fn import_from_dotenv(path: &str) -> Result<()> {
         }
     }
     store_all(entries)
+}
+
+/// The value in a .env line, without its quotes and trailing comment.
+///
+/// As in other .env readers, `#` starts a comment after whitespace, but not
+/// inside quotes or in the middle of a value.
+fn dotenv_value(raw: &str) -> &str {
+    let value = raw.trim();
+    for quote in ['"', '\''] {
+        if let Some((inner, rest)) = value
+            .strip_prefix(quote)
+            .and_then(|quoted| quoted.split_once(quote))
+        {
+            let rest = rest.trim_start();
+            if rest.is_empty() || rest.starts_with('#') {
+                return inner;
+            }
+        }
+    }
+    if value.starts_with('#') {
+        return "";
+    }
+    let comment = value
+        .match_indices('#')
+        .find(|(i, _)| value[..*i].ends_with(char::is_whitespace));
+    match comment {
+        Some((i, _)) => value[..i].trim_end(),
+        None => value,
+    }
 }
 
 /// Store secrets one by one, failing if any could not be stored.
@@ -340,4 +363,29 @@ fn store_all(entries: Vec<(String, SecretValue)>) -> Result<()> {
         provider.name()
     ));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dotenv_value;
+
+    #[test]
+    fn dotenv_values_drop_quotes_and_comments() {
+        for (raw, expected) in [
+            ("abc", "abc"),
+            ("  abc  # note", "abc"),
+            ("abc\t# note", "abc"),
+            ("pa#ss", "pa#ss"),
+            ("p# x #y", "p# x"),
+            ("\"a # b\"", "a # b"),
+            ("\"a\" # note", "a"),
+            ("'a \"b\"' # note", "a \"b\""),
+            ("# only a comment", ""),
+            ("\"unclosed", "\"unclosed"),
+            ("\"a\"b", "\"a\"b"),
+            ("", ""),
+        ] {
+            assert_eq!(dotenv_value(raw), expected, "{raw:?}");
+        }
+    }
 }
