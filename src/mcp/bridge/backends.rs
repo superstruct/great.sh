@@ -217,6 +217,10 @@ pub fn build_command(
                     "--permission-mode",
                     "dontAsk",
                     "--strict-mcp-config",
+                    // Hooks in the settings of the directory it runs in would
+                    // execute commands, and a client can choose the directory.
+                    "--setting-sources",
+                    "user",
                 ]),
                 AccessLevel::WorkspaceWrite => args.add(["--permission-mode", "acceptEdits"]),
                 AccessLevel::Full => args.add(["--dangerously-skip-permissions"]),
@@ -445,7 +449,7 @@ mod tests {
             [
                 "-p --output-format stream-json --verbose \
                  --tools Read,Grep,Glob,WebSearch,WebFetch \
-                 --permission-mode dontAsk --strict-mcp-config",
+                 --permission-mode dontAsk --strict-mcp-config --setting-sources user",
                 "-p --output-format stream-json --verbose --permission-mode acceptEdits",
                 "-p --output-format stream-json --verbose --dangerously-skip-permissions",
             ]

@@ -66,11 +66,12 @@ edit files or change anything else. See [Access levels](#access-levels).
 ## Access levels
 
 `access` decides what backends may do on your machine. Set it in `great.toml`
-or with `--access`. It applies to every call; a client cannot change it.
+or with `--access`. It applies to every call, and a client cannot change the
+setting.
 
 | Backend | `read-only` *(default)* | `workspace-write` | `full` |
 |---------|-------------------------|-------------------|--------|
-| Claude | `--tools Read,Grep,Glob,WebSearch,WebFetch --permission-mode dontAsk --strict-mcp-config`: no shell, edit or MCP tools | `--permission-mode acceptEdits`: edits files in the working directory; other actions run only if your settings allow them | `--dangerously-skip-permissions` |
+| Claude | `--tools Read,Grep,Glob,WebSearch,WebFetch --permission-mode dontAsk --strict-mcp-config --setting-sources user`: no shell, edit or MCP tools | `--permission-mode acceptEdits`: edits files in the working directory; other actions run only if your settings allow them | `--dangerously-skip-permissions` |
 | Codex | `--sandbox read-only`: commands run, but cannot write | `--sandbox workspace-write`: writes only in the working directory and temporary directories | `--sandbox danger-full-access` |
 | Gemini | `--approval-mode default` with an admin policy that allows only read tools; no MCP servers | `--approval-mode auto_edit`: edits files in the workspace; shell commands run only if your policies allow them | `--approval-mode yolo` |
 | Grok | `--permission-mode dontAsk` with only read and web tools, MCP tools denied | `--sandbox workspace --permission-mode acceptEdits`: writes only in the working directory, `~/.grok` and temporary directories | `--always-approve` |
@@ -80,10 +81,12 @@ What the levels do **not** cover:
 
 - **Reading.** No level limits which files a backend can read, and answers can
   contain what it read. `allowed-dirs` limits the bridge, not the backends.
-- **Your own CLI configuration.** Backends load your settings and those of the
-  directory they run in. Hooks in them run at every level, and Gemini is told to
-  trust the directory (`--skip-trust`). Only run the bridge in directories you
-  trust.
+- **CLI configuration and hooks.** Backends load your settings, and your own hooks
+  run at every level. At `read-only`, Claude ignores the settings of the directory
+  it runs in, hooks included, and does not read its `CLAUDE.md`. The other backends may still load theirs, and Gemini
+  is told to trust the directory (`--skip-trust`), so a hook there could run
+  commands at any level. A client can choose that directory with `work_dir`. Only
+  use directories you trust, and set `allowed-dirs` to limit the choice.
 - **MCP servers of Codex.** Codex has no switch to turn off all configured MCP
   servers, and they run outside its sandbox. At `read-only`, the other backends
   get no MCP tools. At higher levels, all backends keep yours. The exception is
@@ -214,7 +217,7 @@ Flags: `--backends`, `--preset`, `--access`, `--timeout`, `--allowed-dirs`, and
 `--log-level` (`off` to `trace`; logs go to stderr).
 
 The bridge refuses to start if `great.toml` exists but cannot be read or is
-invalid, or if none of the `allowed-dirs` exist. Starting anyway would drop
+invalid, if `[mcp-bridge]` has a setting it does not know, or if none of the `allowed-dirs` exist. Starting anyway would drop
 restrictions you rely on.
 
 ## Migrating from `auto-approve`
