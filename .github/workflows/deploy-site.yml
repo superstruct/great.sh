@@ -1,0 +1,84 @@
+name: deploy-site
+
+# Publishes the "site-dist" artifact that site.yml left in the same run. No
+# repository or npm code is built here, because this job can obtain AWS credentials.
+#
+# Do not add an `environment` to this job: it would change the OIDC subject, which
+# the role's trust policy in infra/cdk matches against the branch or tag.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Version that releases/latest must already serve (default is any)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site-dist
+          path: dist
+
+      # The site carries install.sh, which refuses releases without checksums. Going
+      # live before such a release is the latest one would break every new install.
+      - name: Check that the new installer can install the latest release
+        env:
+          VERSION: ${{ inputs.version }}
+          GREAT_INSTALL_DIR: ${{ runner.temp }}/great
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            if sh dist/install.sh; then
+              installed="$("$GREAT_INSTALL_DIR/great" --version)"
+              if [ -z "$VERSION" ] || [ "$installed" = "great $VERSION" ]; then
+                exit 0
+              fi
+              echo "Latest release is '$installed', expected 'great $VERSION'."
+            fi
+            echo "Attempt $attempt failed."
+            sleep 10
+          done
+          echo "::error::install.sh cannot install the expected release from releases/latest; site not deployed."
+          exit 1
+
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: arn:aws:iam::756605216505:role/great-sh-deploy
+          aws-region: us-east-1
+
+      - name: Deploy assets
+        run: |
+          aws s3 sync dist/assets s3://great.sh-cloudfront/assets \
+            --cache-control "public,max-age=31536000,immutable"
+
+      - name: Deploy HTML
+        run: |
+          aws s3 sync dist s3://great.sh-cloudfront \
+            --exclude "assets/*" \
+            --cache-control "no-cache" \
+            --delete
+
+      - name: Invalidate CloudFront
+        env:
+          DISTRIBUTION_ID: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+        run: |
+          if [ -z "$DISTRIBUTION_ID" ]; then
+            echo "::error::CLOUDFRONT_DISTRIBUTION_ID repo variable is not set — CDN not invalidated (S3 already updated)."
+            exit 1
+          fi
+          aws cloudfront create-invalidation \
+            --distribution-id "$DISTRIBUTION_ID" \
+            --paths "/*"

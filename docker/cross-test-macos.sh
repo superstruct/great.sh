@@ -7,6 +7,7 @@
 set -euo pipefail
 
 # Source auto-detected osxcross env vars
+# shellcheck source=/dev/null
 source /etc/profile.d/osxcross-env.sh
 
 TARGETS=(x86_64-apple-darwin aarch64-apple-darwin)

@@ -5,169 +5,111 @@ on:
     tags: ['v*']
 
 permissions:
-  id-token: write
-  contents: write
+  contents: read
 
-env:
-  CARGO_TERM_COLOR: always
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  check:
-    name: Check & Lint
+  version:
+    name: Check version
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          components: rustfmt, clippy
+          persist-credentials: false
 
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Check formatting
-        run: cargo fmt --check
-
-      - name: Clippy
-        run: cargo clippy -- -D warnings
-
-  test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Run tests
-        run: cargo test --verbose
-
-  build:
-    name: Build (${{ matrix.target }})
-    needs: [check, test]
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-            asset: great-linux-x86_64
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-            asset: great-linux-aarch64
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            asset: great-macos-x86_64
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            asset: great-macos-aarch64
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Install cross-compilation tools
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
+      # --locked also rejects a Cargo.lock that was not updated with the version.
+      - name: Tag must match Cargo.toml
+        id: version
         run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
+          version="$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.name == "great-sh") | .version')"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml. Update Cargo.toml and Cargo.lock, then tag that commit."
+            exit 1
+          fi
+          case "$version" in
+            *-*) prerelease=true ;;
+            *) prerelease=false ;;
+          esac
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >>"$GITHUB_OUTPUT"
 
-      - name: Set version from tag
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          sed -i.bak "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
-          rm -f Cargo.toml.bak
-
-      - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-
-      - name: Rename binary
-        run: cp target/${{ matrix.target }}/release/great ${{ matrix.asset }}
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.asset }}
-          path: ${{ matrix.asset }}
+  verify:
+    name: Verify
+    needs: version
+    uses: ./.github/workflows/ci.yml
 
   release:
     name: Create Release
-    needs: build
+    needs: [version, verify]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the release
+      id-token: write # sign the provenance attestation
+      attestations: write # store the attestation
+      artifact-metadata: write # link the attestation to the assets
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: artifacts
+          pattern: great-*
+          path: release
+          merge-multiple: true
 
-      - name: Collect binaries
+      # Named one by one, so a missing binary fails the release.
+      - name: Generate checksums
+        working-directory: release
         run: |
-          mkdir -p release
-          for dir in artifacts/great-*; do
-            name=$(basename "$dir")
-            cp "$dir/$name" "release/$name"
-            chmod +x "release/$name"
-          done
+          sha256sum great-linux-x86_64 great-linux-aarch64 great-macos-x86_64 great-macos-aarch64 \
+            | tee SHA256SUMS
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      # SHA256SUMS sits next to the binaries, so it only detects corruption. The
+      # attestation ties each binary to this workflow and commit.
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          generate_release_notes: true
-          files: release/*
+          subject-checksums: release/SHA256SUMS
 
+      # The release is created as a draft and published once every asset is uploaded,
+      # so releases/latest never serves an incomplete one.
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+        run: |
+          cat >notes.md <<EOF
+          ### Verifying a download
+
+          \`install.sh\` and \`great update\` check the binary against \`SHA256SUMS\`. To also check that it was built by this repository's release workflow, use the GitHub CLI:
+
+          \`\`\`sh
+          gh attestation verify great-linux-x86_64 --repo $GH_REPO --signer-workflow $GH_REPO/.github/workflows/release.yml
+          \`\`\`
+
+          EOF
+
+          flags=()
+          if [ "$PRERELEASE" = "true" ]; then
+            flags=(--prerelease --latest=false)
+          fi
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md --generate-notes "${flags[@]}"
+
+  # install.sh is part of the site, so the site must never be ahead of the release.
   deploy-site:
     name: Deploy Site
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter great-sh build
-
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: arn:aws:iam::756605216505:role/great-sh-deploy
-          aws-region: us-east-1
-
-      - name: Deploy assets
-        run: |
-          aws s3 sync site/dist/assets s3://great.sh-cloudfront/assets \
-            --cache-control "public,max-age=31536000,immutable"
-
-      - name: Deploy HTML
-        run: |
-          aws s3 sync site/dist s3://great.sh-cloudfront \
-            --exclude "assets/*" \
-            --cache-control "no-cache" \
-            --delete
-
-      - name: Invalidate CloudFront
-        env:
-          DISTRIBUTION_ID: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
-        run: |
-          if [ -z "$DISTRIBUTION_ID" ]; then
-            echo "::error::CLOUDFRONT_DISTRIBUTION_ID repo variable is not set — CDN not invalidated (S3 already updated)."
-            exit 1
-          fi
-          aws cloudfront create-invalidation \
-            --distribution-id "$DISTRIBUTION_ID" \
-            --paths "/*"
+    needs: [version, release]
+    if: needs.version.outputs.prerelease == 'false'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy-site.yml
+    with:
+      version: ${{ needs.version.outputs.version }}

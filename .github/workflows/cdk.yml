@@ -9,7 +9,6 @@ on:
   workflow_dispatch:
 
 permissions:
-  id-token: write
   contents: read
 
 concurrency:
@@ -19,22 +18,30 @@ concurrency:
 jobs:
   deploy:
     name: Deploy CDK Infrastructure
+    # The role only trusts this branch, so a dispatch from another one could not
+    # deploy. Do not add an `environment`: it would change the OIDC subject.
+    if: github.ref == 'refs/heads/release'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
 
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 22
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
 
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: arn:aws:iam::756605216505:role/great-sh-cdk-deploy
           role-session-name: great-sh-cdk-${{ github.run_id }}
@@ -42,5 +49,4 @@ jobs:
           role-duration-seconds: 7200
 
       - name: CDK Deploy
-        working-directory: infra/cdk
-        run: npx cdk deploy --require-approval never
+        run: pnpm --filter great-sh-cdk exec cdk deploy --require-approval never
