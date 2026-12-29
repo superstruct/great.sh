@@ -6,7 +6,7 @@
   "plugins": [
     {
       "name": "great",
-      "description": "great.sh Loop — evidence-gated AI agent loop (builder, verifier, reviewer + optional scout)",
+      "description": "Evidence-gated build loop: a builder implements a spec, an independent verifier and reviewer check it, and confirmed findings are fixed before commit",
       "source": "./loop",
       "category": "development",
       "homepage": "https://github.com/superstruct/great.sh"

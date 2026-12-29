@@ -1,5 +1,12 @@
 {
   "name": "great",
-  "version": "0.4.0",
-  "description": "great.sh Loop — evidence-gated AI agent loop (builder, verifier, reviewer + optional scout)"
+  "version": "0.5.0",
+  "description": "Evidence-gated build loop: a builder implements a spec, an independent verifier and reviewer check it, and confirmed findings are fixed before commit",
+  "author": {
+    "name": "Superstruct",
+    "url": "https://github.com/superstruct"
+  },
+  "homepage": "https://github.com/superstruct/great.sh",
+  "repository": "https://github.com/superstruct/great.sh",
+  "license": "Apache-2.0"
 }
