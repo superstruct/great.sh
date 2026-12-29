@@ -40,6 +40,10 @@ rotate them.
   did not create alone.
 - `great apply` could install unrelated npm packages named `gh`, `jq` or `rg`.
 - `great mcp test` reported success for servers that did not start.
+- Misspelled settings in `[mcp-bridge]`, and unknown sections, were ignored.
+- `great apply` installed Claude Code and mise again when `~/.local/bin` was not on
+  `PATH`.
+- `great vault import` stored a trailing `# comment` as part of the secret.
 - Locked or signed-out secret providers looked like missing secrets.
 - `great template update` had no effect, and `template apply` dropped comments.
 - Linux binaries needed glibc 2.39. They are now static and run on any distribution.
@@ -68,6 +72,8 @@ rotate them.
 - `great loop install` updates an older plugin, grants no permissions, and leaves
   a custom statusline alone. It removes the teams config that earlier versions
   wrote, which Claude Code never read.
+- Installing over a version from before the plugin removed your own hooks if they
+  shared a matcher with one of ours. They are kept.
 - Shorter prompts, and evals for the reviewer and backlog skill.
 
 ## Loop plugin 0.4.0 — 2026-07-11
