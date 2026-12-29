@@ -659,13 +659,24 @@ fn sync_pull_no_data() {
 // Update
 // -----------------------------------------------------------------------
 
+/// Both forms must exit non-zero when GitHub cannot be reached, so scripts can
+/// tell a failed check from "up to date". The dead proxy keeps this offline.
 #[test]
-fn update_check_runs() {
-    great()
-        .args(["update", "--check"])
-        .assert()
-        .success()
-        .stderr(predicate::str::contains("Current version: 0.1.0"));
+fn update_exits_nonzero_when_check_fails() {
+    for args in [&["update"][..], &["update", "--check"]] {
+        great()
+            .args(args)
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env_remove("https_proxy")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .assert()
+            .failure()
+            .stderr(
+                predicate::str::contains(concat!("Current version: ", env!("CARGO_PKG_VERSION")))
+                    .and(predicate::str::contains("failed to check for updates")),
+            );
+    }
 }
 
 // -----------------------------------------------------------------------
