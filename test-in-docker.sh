@@ -47,6 +47,19 @@ nok() {
   fi
 }
 
+# exits DESC CODE CMD... — asserts CMD exits with exactly CODE
+exits() {
+  local desc="$1"; local expected="$2"; shift 2
+  local out code
+  out=$(eval "$@" 2>&1) && code=0 || code=$?
+  if [ "$code" -eq "$expected" ]; then
+    pass "$desc"
+  else
+    fail "$desc (expected exit=$expected, got $code)"
+    printf '  OUTPUT: %s\n' "$(echo "$out" | head -5)"
+  fi
+}
+
 # contains DESC PATTERN CMD... — asserts CMD output matches PATTERN
 contains() {
   local desc="$1"; local pattern="$2"; shift 2
@@ -222,6 +235,13 @@ ok   "apply --skip tools --dry-run"           "$GREAT apply --skip tools --dry-r
 # --verbose
 ok   "apply --dry-run --verbose"              "$GREAT --verbose apply --dry-run < /dev/null"
 
+# Unattended runs need --yes, and an empty config changes nothing
+exits "apply without confirmation is refused" 1  "$GREAT --non-interactive apply < /dev/null"
+contains "refusal mentions --yes"  "\-\-yes"  "$GREAT --non-interactive apply 2>&1 < /dev/null"
+printf '' > great.toml
+ok   "apply with empty config exits 0"        "$GREAT --non-interactive apply < /dev/null"
+contains "empty config plans nothing"  "already in place"  "$GREAT --non-interactive apply 2>&1 < /dev/null"
+
 cd /
 rm -rf "$TMPDIR_APPLY"
 
@@ -231,22 +251,23 @@ section "great doctor"
 TMPDIR_DOCTOR=$(mktemp -d)
 cd "$TMPDIR_DOCTOR"
 
-ok   "doctor exits 0"                          "$GREAT doctor"
+# A bare container lacks required tools, which doctor must report as exit 1
+exits "doctor exits 1 when tools are missing" 1  "$GREAT doctor"
 contains "doctor shows checks"   "[Pp]latform|[Cc]heck|[Dd]octor|[Pp]ass|[Ff]ail"   "$GREAT doctor 2>&1"
 
-# --fix (non-interactive, no sudo available in container)
-ok   "doctor --fix exits 0"                    "$GREAT doctor --fix < /dev/null"
+# --fix still reports what it found
+exits "doctor --fix exits 1" 1                 "$GREAT doctor --fix < /dev/null"
 
 # --non-interactive
-ok   "doctor --non-interactive exits 0"        "$GREAT --non-interactive doctor"
+exits "doctor --non-interactive exits 1" 1     "$GREAT --non-interactive doctor"
 
 # With config
 $GREAT init --template ai-minimal > /dev/null 2>&1
-ok   "doctor with config exits 0"              "$GREAT doctor"
+exits "doctor with config exits 1" 1           "$GREAT doctor"
 contains "doctor with config covers MCP"   "[Mm][Cc][Pp]|[Cc]laude|config"   "$GREAT doctor 2>&1"
 
 # doctor with config + --fix --non-interactive
-ok   "doctor --fix --non-interactive"          "$GREAT --non-interactive doctor --fix < /dev/null"
+exits "doctor --fix --non-interactive" 1       "$GREAT --non-interactive doctor --fix < /dev/null"
 
 cd /
 rm -rf "$TMPDIR_DOCTOR"
@@ -258,25 +279,30 @@ TMPDIR_VAULT=$(mktemp -d)
 cd "$TMPDIR_VAULT"
 
 # login
-ok   "vault login exits 0"                     "$GREAT vault login"
-contains "vault login shows providers"  "[Pp]rovider|[Kk]ey|[Ee]nv|[Ss]ecret"   "$GREAT vault login 2>&1"
+# No keyring service here, so nothing can be stored and that must be an error
+nok  "vault login fails without a keychain"    "$GREAT vault login"
+contains "vault login says what to configure"  "provider ="   "$GREAT vault login 2>&1"
 
 # unlock
 ok   "vault unlock exits 0"                    "$GREAT vault unlock"
 contains "vault unlock shows status"  "[Ss]tatus|provider|ready|[Vv]ault"   "$GREAT vault unlock 2>&1"
 
 # set — with value as arg
-ok   "vault set key value exits 0"             "$GREAT vault set TEST_KEY test_value_123"
-contains "vault set shows result"  "[Ss]tored|[Ss]et|[Cc]ould not store|environment"   "$GREAT vault set TEST_KEY test_value_123 2>&1"
+nok  "vault set fails when it cannot store"    "$GREAT vault set TEST_KEY test_value_123"
+not_contains "vault set hides the value"  "test_value_123"   "$GREAT vault set TEST_KEY test_value_123 2>&1"
 
 # set — empty value via stdin
-ok   "vault set empty value exits 0"           "printf '' | $GREAT vault set EMPTY_KEY"
-contains "vault set empty warns"  "[Ee]mpty|[Cc]annot be empty"   "printf '' | $GREAT vault set EMPTY_KEY 2>&1"
+nok  "vault set empty value fails"             "printf '' | $GREAT vault set EMPTY_KEY"
+
+# run — the command gets the secrets and its exit code is passed on
+printf '[secrets]\nprovider = "env"\nrequired = ["RUN_KEY"]\n' > great.toml
+nok  "vault run fails when a secret is unset"  "$GREAT vault run -- true"
+exits "vault run passes on the exit code" 7    "RUN_KEY=x $GREAT vault run -- sh -c 'exit 7'"
+rm -f great.toml
 
 # import from env provider
-ok   "vault import env exits 0"                "$GREAT vault import env"
 export FAKE_API_KEY="sk-test-1234"
-ok   "vault import env with API-style var"     "$GREAT vault import env"
+nok  "vault import env fails when it cannot store"  "$GREAT vault import env"
 unset FAKE_API_KEY
 
 # import from non-existent .env file
@@ -292,8 +318,8 @@ export GOOGLE_API_KEY='sk-google-test'
 EMPTY_KEY=
 MALFORMED_NO_EQUALS
 EOF
-ok   "vault import from .env file exits 0"     "$GREAT vault import test.env"
-contains "vault import .env shows result"  "[Ii]mport|[Ss]tored|skip"   "$GREAT vault import test.env 2>&1"
+nok  "vault import .env fails when it cannot store"  "$GREAT vault import test.env"
+not_contains "vault import .env hides values"  "sk-"   "$GREAT vault import test.env 2>&1"
 
 # import from named providers (should gracefully fail on Linux with no keychain)
 ok   "vault import keychain exits 0"           "$GREAT vault import keychain 2>&1; true"
@@ -324,8 +350,9 @@ contains "mcp add no config error"  "great.toml|init"   "$GREAT mcp add myserver
 
 # add — with config
 $GREAT init --template ai-minimal > /dev/null 2>&1
-ok   "mcp add new server exits 0"             "$GREAT mcp add myserver"
-contains "mcp add success"  "[Aa]dded|server|great.toml"   "$GREAT mcp add myserver 2>&1"
+nok  "mcp add refuses to guess a package"     "$GREAT mcp add myserver"
+ok   "mcp add with a command exits 0"         "$GREAT mcp add myserver --command false"
+ok   "mcp add well-known server exits 0"      "$GREAT mcp add playwright"
 
 # add duplicate — idempotent
 ok   "mcp add duplicate exits 0"              "$GREAT mcp add myserver"
@@ -345,10 +372,11 @@ ok   "mcp test unknown server exits 0"        "$GREAT mcp test nonexistent_serve
 contains "mcp test unknown error"  "[Nn]ot found"   "$GREAT mcp test nonexistent_server_xyz 2>&1"
 
 # test a specific server name that IS in config (add then test)
-$GREAT mcp add testserver > /dev/null 2>&1
-ok   "mcp test known server exits 0"          "$GREAT mcp test testserver"
-# Server will likely fail to start (npx not installed), but command must exit 0
-contains "mcp test known shows result"  "command|[Nn]ot found|start|error"   "$GREAT mcp test testserver 2>&1"
+$GREAT mcp add broken --command false > /dev/null 2>&1
+nok  "mcp test fails for a non-server"        "$GREAT mcp test broken"
+$GREAT mcp add bridge --command $GREAT --arg mcp-bridge > /dev/null 2>&1
+ok   "mcp test completes a real handshake"    "$GREAT mcp test bridge"
+contains "mcp test names the server"  "great-mcp-bridge"   "$GREAT mcp test bridge 2>&1"
 
 cd /
 rm -rf "$TMPDIR_MCP"
@@ -400,14 +428,14 @@ contains "sync push no config warns"  "[Nn]o.*great.toml|[Nn]othing"   "$GREAT s
 # push — with config
 $GREAT init --template ai-minimal > /dev/null 2>&1
 ok   "sync push with config exits 0"          "$GREAT sync push"
-contains "sync push warns cloud not available" "[Cc]loud.*not.*yet|[Ss]aving locally"   "$GREAT sync push 2>&1"
+contains "sync push says it stays local" "stay on this machine"   "$GREAT sync push 2>&1"
 contains "sync push saves file locally"  "[Ss]aved"   "$GREAT sync push 2>&1"
 
 # pull — no data (fresh dir)
 TMPDIR_SYNC2=$(mktemp -d)
 cd "$TMPDIR_SYNC2"
-ok   "sync pull no data exits 0"              "$GREAT sync pull"
-contains "sync pull no data warns"  "[Nn]o.*sync|not.*available|[Ll]ocal|[Nn]o.*found"   "$GREAT sync pull 2>&1"
+ok   "sync pull no data exits 0"              "HOME=$TMPDIR_SYNC2 $GREAT sync pull"
+contains "sync pull no data warns"  "No sync data found"   "HOME=$TMPDIR_SYNC2 $GREAT sync pull 2>&1"
 cd "$TMPDIR_SYNC"
 rm -rf "$TMPDIR_SYNC2"
 
@@ -561,7 +589,7 @@ ok   "diff with corrupt config handled"       "$GREAT diff 2>&1; true"
 printf '' > great.toml
 ok   "status with empty config exits 0"       "$GREAT status"
 ok   "diff with empty config exits 0"         "$GREAT diff"
-ok   "doctor with empty config exits 0"       "$GREAT doctor"
+exits "doctor with empty config exits 1" 1    "$GREAT doctor"
 
 # Minimal great.toml
 cat > great.toml <<'EOF'
@@ -592,25 +620,32 @@ MCP_LIST='{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
 MCP_INIT_ACK='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"0.1"}}}'
 MCP_NOTIFY='{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}'
 
-# Send initialize then tools/list
-out=$(printf '%s\n%s\n%s\n' "$MCP_INIT_ACK" "$MCP_NOTIFY" "$MCP_LIST" | timeout 5 $GREAT mcp-bridge --preset minimal 2>/dev/null) && code=0 || code=$?
-if echo "$out" | grep -q '"tools"'; then
-  pass "mcp-bridge tools/list returns tools array"
-elif echo "$out" | grep -q '"result"'; then
-  warn "mcp-bridge tools/list returned result but no tools key"
-else
-  fail "mcp-bridge tools/list gave no valid response (exit=$code)"
-  printf '  OUTPUT: %s\n' "$(echo "$out" | head -5)"
-fi
+MCP_CALL='{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"prompt","arguments":{"prompt":"hello"}}}'
 
-# Verify each preset exposes correct number of tools
+# This container has no AI CLIs, so the bridge runs in degraded mode: it still
+# speaks the protocol, offers no tools, and explains why when one is called.
+# Input stays open for a moment, as closing it ends the session.
+bridge_session() {
+  (printf '%s\n' "$@"; sleep 1) | timeout 5 $GREAT mcp-bridge --preset "$preset" 2>&1
+}
 for preset in minimal agent research full; do
-  out=$(printf '%s\n%s\n%s\n' "$MCP_INIT_ACK" "$MCP_NOTIFY" "$MCP_LIST" | timeout 5 $GREAT mcp-bridge --preset $preset 2>/dev/null) && code=0 || code=$?
-  tool_count=$(echo "$out" | grep -o '"name"' | wc -l | tr -d ' ')
-  if [ "$tool_count" -gt 0 ]; then
-    pass "mcp-bridge preset=$preset exposes $tool_count tool(s)"
+  out=$(bridge_session "$MCP_INIT_ACK" "$MCP_NOTIFY" "$MCP_LIST" "$MCP_CALL")
+  if echo "$out" | grep -q 'starting in degraded mode'; then
+    pass "mcp-bridge preset=$preset announces degraded mode"
   else
-    warn "mcp-bridge preset=$preset: could not count tools (output: $(echo "$out" | head -2))"
+    fail "mcp-bridge preset=$preset does not announce degraded mode"
+  fi
+  if echo "$out" | grep '"id":2' | grep -q '"tools":\[\]'; then
+    pass "mcp-bridge preset=$preset offers no tools without a backend"
+  else
+    fail "mcp-bridge preset=$preset: expected an empty tools list"
+    printf '  OUTPUT: %s\n' "$(echo "$out" | head -5)"
+  fi
+  if echo "$out" | grep '"id":3' | grep '"isError":true' | grep -q 'No AI CLI backends found'; then
+    pass "mcp-bridge preset=$preset explains a failing tool call"
+  else
+    fail "mcp-bridge preset=$preset: expected an actionable tool error"
+    printf '  OUTPUT: %s\n' "$(echo "$out" | head -5)"
   fi
 done
 
