@@ -1228,4 +1228,51 @@ required = ["REQUIRED"]
         assert_eq!(config.declared_secrets(), ["REQUIRED", "TOKEN"]);
         assert_eq!(config.optional_secrets(), ["HOST"]);
     }
+
+    fn bridge_config(section: &str) -> GreatConfig {
+        toml::from_str(&format!("[mcp-bridge]\n{section}\n")).unwrap()
+    }
+
+    #[test]
+    fn test_bridge_access_level() {
+        for (section, expected) in [
+            ("", None),
+            (
+                "access = \"workspace-write\"",
+                Some(AccessLevel::WorkspaceWrite),
+            ),
+            ("auto-approve = true", Some(AccessLevel::Full)),
+            ("auto-approve = false", Some(AccessLevel::ReadOnly)),
+            (
+                "auto-approve = true\naccess = \"read-only\"",
+                Some(AccessLevel::ReadOnly),
+            ),
+        ] {
+            let bridge = bridge_config(section).mcp_bridge.unwrap();
+            assert_eq!(bridge.access_level(), expected, "{section}");
+        }
+        assert_eq!(AccessLevel::default(), AccessLevel::ReadOnly);
+        let unknown = "[mcp-bridge]\naccess = \"everything\"";
+        assert!(toml::from_str::<GreatConfig>(unknown).is_err());
+    }
+
+    #[test]
+    fn test_validate_bridge_section() {
+        for (section, expected) in [
+            ("auto-approve = true", "use access = \"full\""),
+            ("auto-approve = false", "use access = \"read-only\""),
+            (
+                "auto-approve = true\naccess = \"read-only\"",
+                "ignored because access",
+            ),
+            ("default-backend = \"gpt\"", "unknown backend 'gpt'"),
+            ("timeout-secs = 0", "at least 1"),
+        ] {
+            let messages = bridge_config(section).validate();
+            assert_eq!(messages.len(), 1, "{section}");
+            let (ConfigMessage::Warning(text) | ConfigMessage::Error(text)) = &messages[0];
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(bridge_config("access = \"full\"").validate().is_empty());
+    }
 }

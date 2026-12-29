@@ -14,6 +14,7 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer, ServerInitializeError};
 use rmcp::{tool, tool_router, ErrorData as McpError, ServerHandler, ServiceExt};
 use serde::Serialize;
+use serde_json::Value;
 
 use super::backends::{BackendConfig, Invocation};
 use super::exec::Executor;
@@ -592,8 +593,13 @@ impl GreatBridge {
 }
 
 /// Fill in what the tool attributes cannot say: hints that depend on the
-/// access level, and the size of results.
+/// access level, the size of results, and schemas without Rust's own formats.
 fn describe_behaviour(tool: &mut Tool, access: AccessLevel) {
+    for schema in [Some(&mut tool.input_schema), tool.output_schema.as_mut()] {
+        if let Some(schema) = schema {
+            Arc::make_mut(schema).values_mut().for_each(drop_formats);
+        }
+    }
     // Tools without annotations of their own are the ones that call a backend.
     if tool.annotations.is_none() {
         let read_only = access == AccessLevel::ReadOnly;
@@ -611,6 +617,21 @@ fn describe_behaviour(tool: &mut Tool, access: AccessLevel) {
         MAX_RESULT_SIZE_CHARS.into(),
     );
     tool.meta = Some(meta);
+}
+
+/// Remove `format` keywords such as "uint64", which are not part of JSON
+/// Schema. Claude Code logs a warning for each one.
+fn drop_formats(schema: &mut Value) {
+    match schema {
+        Value::Object(object) => {
+            if object.get("format").is_some_and(Value::is_string) {
+                object.remove("format");
+            }
+            object.values_mut().for_each(drop_formats);
+        }
+        Value::Array(items) => items.iter_mut().for_each(drop_formats),
+        _ => {}
+    }
 }
 
 /// Whether `analyze_code` input is a path rather than code. An absolute path
@@ -730,12 +751,14 @@ mod tests {
     }
 
     #[test]
-    fn schemas_have_object_roots() {
+    fn schemas_are_plain_json_schema_objects() {
         let bridge = bridge(Preset::Full, AccessLevel::ReadOnly, false);
         for tool in bridge.tool_router.list_all() {
             for schema in [Some(&tool.input_schema), tool.output_schema.as_ref()] {
                 let schema = schema.unwrap_or_else(|| panic!("{} has no schema", tool.name));
                 assert_eq!(schema["type"], "object", "{}", tool.name);
+                let json = serde_json::to_string(schema).unwrap();
+                assert!(!json.contains("\"format\":"), "{}: {json}", tool.name);
             }
         }
     }

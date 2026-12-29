@@ -2322,10 +2322,8 @@ fn mcp_bridge_unknown_preset_shows_error_message() {
 /// no AI CLI backends are on PATH. The bridge must NOT bail! with exit code 1.
 ///
 /// We send an `initialize` request and then close stdin. The bridge should
-/// produce a valid JSON-RPC response on stdout and exit 0. The `tools/list`
-/// empty-array behavior is guaranteed by the `list_tools` guard in server.rs
-/// but cannot be reliably asserted here because the rmcp stdio transport may
-/// close before processing subsequent messages after stdin EOF.
+/// produce a valid JSON-RPC response on stdout and exit 0. Everything that
+/// needs a longer conversation is tested in `tests/mcp_bridge.rs`.
 #[test]
 fn mcp_bridge_starts_without_backends() {
     // Use a PATH with no AI CLI binaries to guarantee zero backends.

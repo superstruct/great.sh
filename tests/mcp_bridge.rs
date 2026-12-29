@@ -701,14 +701,21 @@ fn unusable_configuration_stops_the_bridge() {
     assert!(stderr.contains("~/missing"), "{stderr}");
 
     // Ignoring a broken file would drop the restrictions in it.
-    for config in [
-        "[mcp-bridge]\nallowed-dirs = [\"~\"]\naccess = \"everything\"\n",
-        "[mcp-bridge\n",
-        "[mcp-bridge]\ntimeout-secs = 0\n",
+    let restricted = "[mcp-bridge]\nallowed-dirs = [\"~\"]\n";
+    for (extra, reason) in [
+        ("access = \"everything\"", "unknown variant `everything`"),
+        ("timeout-secs = 0", "must be at least 1"),
+        ("[mcp.broken", "TOML parse error"),
     ] {
-        let stderr = Setup::new(&[]).file("great.toml", config).fails();
+        let stderr = Setup::new(&[])
+            .file("great.toml", &format!("{restricted}{extra}\n"))
+            .fails();
         assert!(stderr.contains("great.toml"), "{stderr}");
+        assert!(stderr.contains(reason), "{stderr}");
     }
+    // A great.toml that cannot be read at all.
+    let stderr = Setup::new(&[]).file("great.toml/x", "").fails();
+    assert!(stderr.contains("great.toml"), "{stderr}");
 }
 
 // -- Access levels --------------------------------------------------------
