@@ -42,7 +42,7 @@ site/                     # Marketing site (React + Vite)
 ├── package.json          # Site dependencies
 └── vite.config.ts        # Vite config
 infra/cdk/                # AWS CDK stack
-.github/workflows/        # CD (site deploy) + CDK (infra deploy)
+.github/workflows/        # ci, release (tags), deployment (site), cdk; site and deploy-site are reusable
 ```
 
 ## Conventions
@@ -64,8 +64,11 @@ infra/cdk/                # AWS CDK stack
 
 ## Deployment
 
-- Tag push (`v*`) triggers the release workflow: builds 4 Rust targets, creates GitHub Release, deploys site
-- Push to `release` branch deploys the site to S3 via GitHub Actions OIDC
+- `Cargo.toml` holds the version; `Cargo.lock` must match. A `v*` tag must name that version or the release stops
+- Tag push (`v*`) runs `release.yml`: all of `ci.yml` (static Linux and macOS binaries, smoke-tested), then checksums, a build attestation and the GitHub Release, then the site. A pre-release tag (`v1.0.0-rc1`) never becomes `latest` and does not deploy the site
+- Push to `release` branch deploys the site, and the CDK stack if `infra/cdk/` changed, via GitHub Actions OIDC
+- `install.sh` and `site/public/install.sh` must stay identical, and refuse a download that does not match `SHA256SUMS`
+- Actions are pinned by commit SHA. `deny.toml` gates advisories, licenses and sources; a waiver needs a reason and a revisit date
 - CDK stack manages infra (S3 + CloudFront + ACM + Route53 + IAM OIDC roles)
 - `CLOUDFRONT_DISTRIBUTION_ID` GitHub repo variable used for cache invalidation
 

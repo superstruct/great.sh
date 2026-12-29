@@ -42,6 +42,8 @@ rotate them.
 - `great mcp test` reported success for servers that did not start.
 - Locked or signed-out secret providers looked like missing secrets.
 - `great template update` had no effect, and `template apply` dropped comments.
+- Linux binaries needed glibc 2.39. They are now static and run on any distribution.
+- `great update` exits non-zero when it fails, and replaces the binary atomically.
 
 ### Added
 
@@ -51,6 +53,8 @@ rotate them.
 - `great vault run -- <command>` runs a command with the project's secrets.
 - HTTP MCP servers, `enabled = false`, and 13 well-known servers by name.
 - Rate limits, reasoning effort and worktree in the statusline.
+- Releases include `SHA256SUMS`, which `install.sh` and `great update` check before
+  installing, and a build attestation for `gh attestation verify`.
 
 ## Loop plugin 0.5.0 — unreleased
 
